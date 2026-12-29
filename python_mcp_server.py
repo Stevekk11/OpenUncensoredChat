@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""
+Zero-dependency Python 3 MCP Server (Streamable HTTP JSON-RPC) for Termux or remote Linux/Windows.
+Run in Termux:
+    python3 python_mcp_server.py
+Default endpoint:
+    http://127.0.0.1:8765/mcp
+Optional env vars:
+    MCP_HOST=127.0.0.1  MCP_PORT=8765  MCP_TOKEN=your-secret
+"""
+import base64
+import glob
+import io
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import zipfile
+from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+os.environ.setdefault("MPLBACKEND", "Agg")
+
+ARTIFACTS_DIR = os.path.expanduser(os.environ.get("MCP_ARTIFACTS_DIR", "~/.mcp_artifacts"))
+MAX_ARTIFACTS_BYTES = int(os.environ.get("MCP_MAX_ARTIFACTS_MB", "200")) * 1024 * 1024
+os.makedirs(ARTIFACTS_DIR, exist_ok=True)
+
+_PY_LOCK = threading.Lock()
+_PROC_LOCK = threading.Lock()
+_ACTIVE_PROCS: set[subprocess.Popen] = set()
+
+
+def _artifact_stats() -> tuple[int, int]:
+    count = 0
+    total = 0
+    if not os.path.isdir(ARTIFACTS_DIR):
+        return 0, 0
+    for root, _, files in os.walk(ARTIFACTS_DIR):
+        for fn in files:
+            p = os.path.join(root, fn)
+            try:
+                total += os.path.getsize(p)
+                count += 1
+            except OSError:
+                pass
+    return count, total
+
+
+def _auto_prune_artifacts() -> None:
+    if not os.path.isdir(ARTIFACTS_DIR):
+        return
+    entries: list[tuple[float, int, str]] = []
+    total = 0
+    for root, _, files in os.walk(ARTIFACTS_DIR):
+        for fn in files:
+            p = os.path.join(root, fn)
+            try:
+                st = os.stat(p)
+                entries.append((st.st_mtime, st.st_size, p))
+                total += st.st_size
+            except OSError:
+                pass
+    if total <= MAX_ARTIFACTS_BYTES:
+        return
+    entries.sort(key=lambda x: x[0])  # oldest first
+    for _, sz, p in entries:
+        if total <= MAX_ARTIFACTS_BYTES:
+            break
+        try:
+            os.remove(p)
+            total -= sz
+        except OSError:
+            pass
+
+
+def clean_artifacts() -> tuple[int, int]:
+    removed = 0
+    freed = 0
+    if os.path.isdir(ARTIFACTS_DIR):
+        for name in os.listdir(ARTIFACTS_DIR):
+            p = os.path.join(ARTIFACTS_DIR, name)
+            try:
+                if os.path.isdir(p) and not os.path.islink(p):
+                    for r, _, fs in os.walk(p):
+                        for fn in fs:
+                            fp = os.path.join(r, fn)
+                            try:
+                                freed += os.path.getsize(fp)
+                                removed += 1
+                            except OSError:
+                                pass
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    freed += os.path.getsize(p)
+                    os.remove(p)
+                    removed += 1
+            except OSError:
+                pass
+    # Also clean stale pip build temp directories in $TMPDIR
+    tmp_dir = tempfile.gettempdir()
+    for pat in ("pip-build-env-*", "pip-unpack-*", "pip-req-build-*", "pip-install-*"):
+        for match in glob.glob(os.path.join(tmp_dir, pat)):
+            try:
+                if os.path.isdir(match):
+                    shutil.rmtree(match, ignore_errors=True)
+                else:
+                    os.remove(match)
+            except OSError:
+                pass
+    # Best-effort Termux apt cache clean
+    try:
+        subprocess.run("apt clean", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    except Exception:
+        pass
+    return removed, freed
+
+
+def build_artifacts_zip() -> tuple[bytes, int]:
+    buf = io.BytesIO()
+    count = 0
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        if os.path.isdir(ARTIFACTS_DIR):
+            for root, _, files in os.walk(ARTIFACTS_DIR):
+                for fn in files:
+                    full = os.path.join(root, fn)
+                    rel = os.path.relpath(full, ARTIFACTS_DIR)
+                    try:
+                        zf.write(full, arcname=rel)
+                        count += 1
+                    except OSError:
+                        pass
+    return buf.getvalue(), count
+
+
+def cancel_active_processes() -> int:
+    killed = 0
+    with _PROC_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for proc in procs:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            killed += 1
+        except Exception:
+            try:
+                proc.kill()
+                killed += 1
+            except Exception:
+                pass
+    return killed
+
+HOST = os.environ.get("MCP_HOST", "127.0.0.1")
+PORT = int(os.environ.get("MCP_PORT", "8765"))
+TOKEN = os.environ.get("MCP_TOKEN", "").strip()
+
+TOOLS = [
+    {
+        "name": "run_python",
+        "description": "Execute Python 3 code and return stdout, stderr, and expression output.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "Python 3 source code to run."}
+            },
+            "required": ["code"],
+        },
+    },
+    {
+        "name": "run_shell",
+        "description": "Run a shell command in Termux / host environment and return stdout/stderr.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Shell command to execute."},
+                "timeout_sec": {"type": "integer", "description": "Timeout in seconds (default 300, max 900)."},
+            },
+            "required": ["command"],
+        },
+    },
+    {
+        "name": "read_file",
+        "description": "Read UTF-8 text from a file path (up to 32 KB).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File path to read."}
+            },
+            "required": ["path"],
+        },
+    },
+]
+
+
+def call_tool(name: str, args: dict) -> tuple[list[dict], bool]:
+    if name == "run_python":
+        code = str(args.get("code", ""))
+        stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+        ns = {"__name__": "__main__"}
+        blocks: list[dict] = []
+        try:
+            with _PY_LOCK:
+                prev_cwd = os.getcwd()
+                os.makedirs(ARTIFACTS_DIR, exist_ok=True)
+                os.chdir(ARTIFACTS_DIR)
+                try:
+                    with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                        exec(compile(code, "<mcp_python>", "exec"), ns, ns)
+                finally:
+                    os.chdir(prev_cwd)
+            out = stdout_buf.getvalue()
+            err = stderr_buf.getvalue()
+            text = (out + ("\nSTDERR:\n" + err if err else "")).strip()
+            # Auto-capture any open matplotlib figures as inline PNG image blocks.
+            if "matplotlib.pyplot" in sys.modules:
+                plt = sys.modules["matplotlib.pyplot"]
+                for fig_num in list(plt.get_fignums()):
+                    fig = plt.figure(fig_num)
+                    img_buf = io.BytesIO()
+                    fig.savefig(img_buf, format="png", dpi=150, bbox_inches="tight")
+                    blocks.append({
+                        "type": "image",
+                        "mimeType": "image/png",
+                        "data": base64.b64encode(img_buf.getvalue()).decode("ascii"),
+                    })
+                plt.close("all")
+            _auto_prune_artifacts()
+            if text or not blocks:
+                blocks.insert(0, {"type": "text", "text": (text or "(no output)")[:16000]})
+            return blocks, False
+        except Exception:
+            return [{"type": "text", "text": traceback.format_exc()[:8000]}], True
+
+    if name == "run_shell":
+        cmd = str(args.get("command", ""))
+        timeout = max(1, min(900, int(args.get("timeout_sec", 300))))
+        proc = None
+        try:
+            os.makedirs(ARTIFACTS_DIR, exist_ok=True)
+            proc = subprocess.Popen(
+                cmd,
+                shell=True,
+                cwd=ARTIFACTS_DIR,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            with _PROC_LOCK:
+                _ACTIVE_PROCS.add(proc)
+            stdout, stderr = proc.communicate(timeout=timeout)
+            text = f"exit={proc.returncode}\n{stdout}"
+            if stderr:
+                text += f"\nSTDERR:\n{stderr}"
+            return [{"type": "text", "text": text.strip()[:16000]}], proc.returncode != 0
+        except subprocess.TimeoutExpired:
+            if proc is not None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    proc.kill()
+                proc.communicate()
+            return [{"type": "text", "text": f"Error: Command timed out after {timeout}s"}], True
+        except Exception as exc:
+            return [{"type": "text", "text": f"Error: {exc}"}], True
+        finally:
+            if proc is not None:
+                with _PROC_LOCK:
+                    _ACTIVE_PROCS.discard(proc)
+
+    if name == "read_file":
+        target = os.path.expanduser(str(args.get("path", "")))
+        try:
+            with open(target, "r", encoding="utf-8", errors="replace") as f:
+                return [{"type": "text", "text": f.read(32768)}], False
+        except Exception as exc:
+            return [{"type": "text", "text": f"Error: {exc}"}], True
+
+    return [{"type": "text", "text": f"Unknown tool: {name}"}], True
+
+
+class McpHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        sys.stderr.write(f"[python-mcp] {fmt % args}\n")
+
+    def _send_json(self, status: int, payload: dict):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _check_auth(self) -> bool:
+        if not TOKEN:
+            return True
+        auth = self.headers.get("Authorization", "")
+        if auth != f"Bearer {TOKEN}":
+            self._send_json(401, {"error": "unauthorized"})
+            return False
+        return True
+
+    def do_GET(self):
+        if self.path.rstrip("/") == "/artifacts/download":
+            if not self._check_auth():
+                return
+            zip_bytes, count = build_artifacts_zip()
+            if count == 0:
+                self._send_json(404, {"error": "No MCP artifacts found to download."})
+                return
+            fname = f"mcp_artifacts_{int(time.time())}.zip"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+            self.send_header("Content-Length", str(len(zip_bytes)))
+            self.end_headers()
+            self.wfile.write(zip_bytes)
+            return
+
+        count, total = _artifact_stats()
+        self._send_json(200, {
+            "status": "ok",
+            "server": "python-mcp",
+            "tools": [t["name"] for t in TOOLS],
+            "artifacts_dir": ARTIFACTS_DIR,
+            "artifact_count": count,
+            "artifact_bytes": total,
+        })
+
+    def do_POST(self):
+        if not self._check_auth():
+            return
+        if self.path.rstrip("/") == "/artifacts/clean":
+            removed, freed = clean_artifacts()
+            self._send_json(200, {"cleaned": True, "removed_files": removed, "freed_bytes": freed})
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        try:
+            req = json.loads(raw)
+        except Exception:
+            self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+            return
+
+        req_id = req.get("id")
+        method = req.get("method", "")
+        params = req.get("params") or {}
+
+        if method == "initialize":
+            self._send_json(200, {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "python-mcp", "version": "1.0.0"},
+                },
+            })
+            return
+
+        if method == "notifications/initialized":
+            self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {}})
+            return
+
+        if method == "notifications/cancelled":
+            killed = cancel_active_processes()
+            self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {"cancelled": True, "killed": killed}})
+            return
+
+        if method == "tools/list":
+            self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+            return
+
+        if method == "tools/call":
+            name = str(params.get("name", ""))
+            args = params.get("arguments") or {}
+            content_blocks, is_error = call_tool(name, args)
+            self._send_json(200, {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": content_blocks,
+                    "isError": is_error,
+                },
+            })
+            return
+
+        self._send_json(200, {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        })
+
+
+if __name__ == "__main__":
+    print(f"Python MCP Server listening on http://{HOST}:{PORT}/mcp")
+    ThreadingHTTPServer((HOST, PORT), McpHandler).serve_forever()
