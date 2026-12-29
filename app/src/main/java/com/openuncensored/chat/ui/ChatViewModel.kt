@@ -1,8 +1,19 @@
 package com.openuncensored.chat.ui
 
 import android.app.Application
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.widget.Toast
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.openuncensored.chat.MainActivity
+import com.openuncensored.chat.R
 import com.openuncensored.chat.data.AppSettings
 import com.openuncensored.chat.data.AttachedItem
 import com.openuncensored.chat.data.ChatMessage
@@ -47,6 +58,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var activeJob: Job? = null
 
     init {
+        ensureNotificationChannel()
         val settings = store.loadSettings()
         val history = store.loadHistory()
         _state.value = ChatUiState(
@@ -221,6 +233,102 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         persistIfNeeded(_state.value.activeSession)
     }
 
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val mgr = getApplication<Application>().getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (mgr.getNotificationChannel(NOTIF_CHANNEL_ID) == null) {
+                val ch = NotificationChannel(
+                    NOTIF_CHANNEL_ID,
+                    "Response Ready",
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                ).apply {
+                    description = "Notifies when the assistant finishes generating a response"
+                }
+                mgr.createNotificationChannel(ch)
+            }
+        }
+    }
+
+    private fun notifyResponseComplete(replyText: String) {
+        val ctx = getApplication<Application>()
+        val snippet = replyText.replace(Regex("[#*`_]+"), "").trim().take(120).ifBlank { "Response is ready." }
+        val openIntent = Intent(ctx, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            ctx,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notif = NotificationCompat.Builder(ctx, NOTIF_CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("OpenUncensored")
+            .setContentText(snippet)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(snippet))
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        runCatching {
+            NotificationManagerCompat.from(ctx).notify(NOTIF_ID, notif)
+        }
+    }
+
+    fun retryAssistantMessage(assistantMsgId: String) {
+        if (_state.value.isStreaming) return
+        val cur = _state.value.activeSession
+        val idx = cur.messages.indexOfFirst { it.id == assistantMsgId }
+        if (idx <= 0) return
+        val prevUser = cur.messages.subList(0, idx).lastOrNull { it.role == "user" } ?: return
+        val trimmedMsgs = cur.messages.subList(0, cur.messages.indexOf(prevUser))
+        val updated = cur.copy(messages = trimmedMsgs, updatedAt = System.currentTimeMillis())
+        _state.update { it.copy(activeSession = updated, errorBanner = null) }
+        persistIfNeeded(updated)
+        sendMessage(prevUser.content)
+    }
+
+    fun submitFeedback(assistantMsgId: String, isLike: Boolean, description: String) {
+        val cur = _state.value.activeSession
+        val target = cur.messages.firstOrNull { it.id == assistantMsgId } ?: return
+        val tag = if (isLike) "like" else "dislike"
+        val updatedMsgs = cur.messages.map { m ->
+            if (m.id == assistantMsgId) m.copy(feedback = tag) else m
+        }
+        val updatedSession = cur.copy(messages = updatedMsgs, updatedAt = System.currentTimeMillis())
+        _state.update { it.copy(activeSession = updatedSession) }
+        persistIfNeeded(updatedSession)
+
+        val ctx = getApplication<Application>()
+        val s = _state.value.settings
+        val desc = description.trim()
+        if (desc.isEmpty() || s.apiKey.isBlank()) {
+            Toast.makeText(ctx, if (isLike) "Marked helpful" else "Feedback saved", Toast.LENGTH_SHORT).show()
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                OpenUncensoredClient.updatePreferencesMemory(
+                    settings = s,
+                    isLike = isLike,
+                    assistantSnippet = target.content,
+                    userFeedback = desc,
+                )
+            }.onSuccess { newMem ->
+                val nextSettings = _state.value.settings.copy(preferencesMemory = newMem)
+                store.saveSettings(nextSettings)
+                _state.update { it.copy(settings = nextSettings) }
+                Toast.makeText(ctx, "Saved preference to memory", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                Toast.makeText(ctx, "Memory update failed: ${err.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun triggerCompact() {
+        if (_state.value.isStreaming) return
+        handleCompactCommand()
+    }
+
     fun sendMessage(rawText: String) {
         val text = rawText.trim()
         val attachments = _state.value.pendingAttachments
@@ -314,9 +422,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 _state.update { it.copy(errorBanner = e.message ?: "Request failed") }
             } finally {
+                val finalMsg = _state.value.activeSession.messages.firstOrNull { it.id == assistantId }
+                val completedNormally = activeJob?.isCancelled != true && finalMsg != null && finalMsg.content.isNotBlank()
                 _state.update { it.copy(isStreaming = false) }
                 persistIfNeeded(_state.value.activeSession)
                 refreshRemoteMetadata()
+                if (completedNormally) {
+                    notifyResponseComplete(finalMsg!!.content)
+                }
             }
         }
     }
@@ -324,42 +437,66 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleLearnCommand(arg: String) {
         val cur = _state.value.activeSession
         val s = _state.value.settings
-        val reply = when {
-            arg.equals("clear", ignoreCase = true) -> {
+        if (arg.equals("clear", ignoreCase = true) || arg.isBlank()) {
+            val reply = if (arg.equals("clear", ignoreCase = true)) {
                 val next = s.copy(learnedSkills = emptyList())
                 store.saveSettings(next)
                 _state.update { it.copy(settings = next) }
                 "Cleared all learned skills."
-            }
-            arg.isBlank() -> {
-                if (s.learnedSkills.isEmpty()) {
-                    "No learned skills yet.\n\nUse `/learn <rule or note>` to teach the assistant something it will remember across all chats. Use `/learn clear` to remove all."
-                } else {
-                    buildString {
-                        appendLine("### Learned Skills (${s.learnedSkills.size})")
-                        s.learnedSkills.forEachIndexed { idx, skill ->
-                            appendLine("${idx + 1}. $skill")
-                        }
-                        append("\nUse `/learn <note>` to add another or `/learn clear` to reset.")
+            } else if (s.learnedSkills.isEmpty()) {
+                "No learned skills yet.\n\nUse `/learn <thing>` to have the assistant craft a reusable skill from your note. Use `/learn clear` to remove all."
+            } else {
+                buildString {
+                    appendLine("### Learned Skills (${s.learnedSkills.size})")
+                    s.learnedSkills.forEachIndexed { idx, skill ->
+                        appendLine("${idx + 1}. $skill")
                     }
+                    append("\nUse `/learn <thing>` to add another or `/learn clear` to reset.")
                 }
             }
-            else -> {
-                val nextSkills = s.learnedSkills + arg
-                val next = s.copy(learnedSkills = nextSkills)
-                store.saveSettings(next)
-                _state.update { it.copy(settings = next) }
-                "Saved to learned skills (#${nextSkills.size}):\n\n> $arg"
+            val userMsg = ChatMessage(role = "user", content = if (arg.isBlank()) "/learn" else "/learn $arg")
+            val botMsg = ChatMessage(role = "assistant", content = reply)
+            val updated = cur.copy(
+                messages = cur.messages + userMsg + botMsg,
+                updatedAt = System.currentTimeMillis(),
+            )
+            _state.update { it.copy(activeSession = updated, errorBanner = null) }
+            persistIfNeeded(updated)
+            return
+        }
+
+        if (s.apiKey.isBlank()) {
+            _state.update { it.copy(errorBanner = "Please add your OpenUncensored API key in Settings first.") }
+            return
+        }
+        val userMsg = ChatMessage(role = "user", content = "/learn $arg")
+        val assistantId = UUID.randomUUID().toString()
+        val placeholder = ChatMessage(id = assistantId, role = "assistant", content = "")
+        val initial = cur.copy(messages = cur.messages + userMsg + placeholder, updatedAt = System.currentTimeMillis())
+        _state.update { it.copy(activeSession = initial, isStreaming = true, errorBanner = null) }
+        persistIfNeeded(initial)
+
+        activeJob = viewModelScope.launch {
+            try {
+                val craftedSkill = OpenUncensoredClient.createSkillFromNote(s, arg)
+                val nextSkills = _state.value.settings.learnedSkills + craftedSkill
+                val nextSettings = _state.value.settings.copy(learnedSkills = nextSkills)
+                store.saveSettings(nextSettings)
+                _state.update { it.copy(settings = nextSettings) }
+                mutateAssistant(assistantId) { msg ->
+                    msg.copy(content = "### Created Skill #${nextSkills.size}\n\n$craftedSkill")
+                }
+            } catch (_: CancellationException) {
+                // cancelled
+            } catch (e: Exception) {
+                mutateAssistant(assistantId) { msg ->
+                    msg.copy(content = "Failed to craft skill: ${e.message}")
+                }
+            } finally {
+                _state.update { it.copy(isStreaming = false) }
+                persistIfNeeded(_state.value.activeSession)
             }
         }
-        val userMsg = ChatMessage(role = "user", content = if (arg.isBlank()) "/learn" else "/learn $arg")
-        val botMsg = ChatMessage(role = "assistant", content = reply)
-        val updated = cur.copy(
-            messages = cur.messages + userMsg + botMsg,
-            updatedAt = System.currentTimeMillis(),
-        )
-        _state.update { it.copy(activeSession = updated, errorBanner = null) }
-        persistIfNeeded(updated)
     }
 
     private fun handleCompactCommand() {
@@ -434,5 +571,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val updated = (listOf(session) + others).sortedByDescending { it.updatedAt }
         store.saveHistory(updated)
         _state.update { it.copy(history = updated) }
+    }
+
+    companion object {
+        private const val NOTIF_CHANNEL_ID = "response_complete"
+        private const val NOTIF_ID = 1001
     }
 }
