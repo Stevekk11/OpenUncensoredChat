@@ -399,27 +399,29 @@ private fun KatexWebBlock(
               color: $textHex;
               font-family: -apple-system, Roboto, "Noto Sans", sans-serif;
               font-size: ${fontSizeSp}px;
-              line-height: 1.5;
+              line-height: 1.55;
               font-weight: ${if (isBold) "600" else "400"};
               overflow-x: hidden;
+              overflow-y: visible;
               word-wrap: break-word;
+              overflow-wrap: anywhere;
             }
             #content {
-              padding: 2px 0;
+              padding: 3px 0 6px 0;
             }
             .display-only {
               text-align: center;
               overflow-x: auto;
-              padding: 4px 2px;
+              padding: 6px 2px 8px 2px;
             }
             .katex-display {
-              margin: 0.4em 0;
+              margin: 0.45em 0;
               overflow-x: auto;
               overflow-y: hidden;
-              padding-bottom: 2px;
+              padding-bottom: 4px;
             }
             .katex {
-              font-size: 1.08em;
+              font-size: 1.06em;
             }
             code {
               background: $codeBgHex;
@@ -437,11 +439,18 @@ private fun KatexWebBlock(
         <body>
           $bodyHtml
           <script>
+            var lastH = 0;
             function reportHeight() {
               var el = document.getElementById('content');
-              var h = Math.ceil(Math.max(el.scrollHeight, el.getBoundingClientRect().height));
-              if (window.AndroidSize && h > 0) {
-                window.AndroidSize.onHeight(h + 4);
+              if (!el) return;
+              var h = Math.ceil(Math.max(
+                el.scrollHeight,
+                el.getBoundingClientRect().height,
+                document.body.scrollHeight || 0
+              ));
+              if (window.AndroidSize && h > 0 && h !== lastH) {
+                lastH = h;
+                window.AndroidSize.onHeight(h + 8);
               }
             }
             document.addEventListener("DOMContentLoaded", function() {
@@ -458,10 +467,19 @@ private fun KatexWebBlock(
                 });
               } catch (e) {}
               reportHeight();
+              if (typeof ResizeObserver !== 'undefined') {
+                try {
+                  new ResizeObserver(reportHeight).observe(document.getElementById('content'));
+                } catch (e) {}
+              }
               if (document.fonts && document.fonts.ready) {
                 document.fonts.ready.then(reportHeight);
               }
-              setTimeout(reportHeight, 120);
+              window.addEventListener('resize', reportHeight);
+              window.addEventListener('load', reportHeight);
+              setTimeout(reportHeight, 80);
+              setTimeout(reportHeight, 250);
+              setTimeout(reportHeight, 600);
             });
           </script>
         </body>
@@ -471,7 +489,8 @@ private fun KatexWebBlock(
 
     val cacheKey = remember(htmlDoc) { htmlDoc.hashCode() }
     var heightDp by remember(cacheKey) {
-        mutableStateOf(katexHeightCache[cacheKey] ?: if (isDisplayMathOnly) 56 else 32)
+        val estLines = (markdownOrLatex.length / 36).coerceAtLeast(1)
+        mutableStateOf(katexHeightCache[cacheKey] ?: if (isDisplayMathOnly) 64 else (estLines * (fontSizeSp + 10)).coerceAtLeast(36))
     }
 
     AndroidView(
@@ -492,6 +511,7 @@ private fun KatexWebBlock(
                 settings.allowFileAccess = true
                 settings.loadWithOverviewMode = false
                 settings.useWideViewPort = false
+                settings.textZoom = 100
                 addJavascriptInterface(
                     object {
                         @JavascriptInterface
