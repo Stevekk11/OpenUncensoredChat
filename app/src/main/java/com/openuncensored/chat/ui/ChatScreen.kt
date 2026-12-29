@@ -1,7 +1,10 @@
 package com.openuncensored.chat.ui
 
+import android.Manifest
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
@@ -9,6 +12,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Base64
+import android.util.LruCache
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -60,12 +64,18 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.ThumbDown
+import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
@@ -97,6 +107,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -106,6 +117,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -124,6 +136,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
 import com.openuncensored.chat.data.AttachedItem
 import com.openuncensored.chat.data.ChatMessage
 import com.openuncensored.chat.data.CreditsInfo
@@ -146,6 +159,24 @@ fun ChatScreen(viewModel: ChatViewModel) {
     var showModelSheet by remember { mutableStateOf(false) }
     var showEffortSheet by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(state.settings.apiKey.isBlank()) }
+    var showContextDialog by remember { mutableStateOf(false) }
+    var feedbackTarget by remember { mutableStateOf<Pair<String, Boolean>?>(null) } // (msgId, isLike)
+    var feedbackNote by remember { mutableStateOf("") }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { }
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
 
     val selectedModelObj = remember(state.models, state.settings.selectedModel) {
         state.models.firstOrNull { it.id == state.settings.selectedModel }
@@ -153,6 +184,18 @@ fun ChatScreen(viewModel: ChatViewModel) {
     val selectedModelLabel = selectedModelObj?.name
         ?: state.settings.selectedModel.substringBefore("-uncensored")
     val modelSupportsImages = selectedModelObj?.supportsImages ?: true
+    val contextLimit = selectedModelObj?.contextLength ?: 128_000
+    val estimatedTokens = remember(state.activeSession.messages, state.settings.systemPrompt, state.settings.learnedSkills, state.settings.preferencesMemory) {
+        val sysChars = state.settings.systemPrompt.length +
+            state.settings.learnedSkills.sumOf { it.length } +
+            state.settings.preferencesMemory.length
+        val msgChars = state.activeSession.messages.sumOf { m ->
+            m.content.length + m.reasoning.length + m.toolEvents.sumOf { it.arguments.length + it.result.length }
+        }
+        (sysChars + msgChars) / 4
+    }
+    val contextFraction = (estimatedTokens.toFloat() / contextLimit.toFloat()).coerceIn(0f, 1f)
+    val contextPercent = (contextFraction * 100f).toInt().coerceIn(0, 100)
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -176,9 +219,19 @@ fun ChatScreen(viewModel: ChatViewModel) {
         }
     }
 
-    LaunchedEffect(state.activeSession.messages.size, state.activeSession.messages.lastOrNull()?.content?.length) {
+    LaunchedEffect(state.activeSession.id) {
         if (state.activeSession.messages.isNotEmpty()) {
-            listState.animateScrollToItem(state.activeSession.messages.lastIndex)
+            listState.scrollToItem(state.activeSession.messages.lastIndex)
+        }
+    }
+
+    LaunchedEffect(state.activeSession.messages.size, state.activeSession.messages.lastOrNull()?.content?.length) {
+        val total = state.activeSession.messages.size
+        if (total > 0 && !listState.isScrollInProgress) {
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            if (total - lastVisible <= 3) {
+                listState.scrollToItem(total - 1)
+            }
         }
     }
 
@@ -322,8 +375,50 @@ fun ChatScreen(viewModel: ChatViewModel) {
                         containerColor = MaterialTheme.colorScheme.surface,
                     ),
                     navigationIcon = {
-                        IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                            Icon(Icons.Rounded.Menu, contentDescription = "History")
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                Icon(Icons.Rounded.Menu, contentDescription = "History")
+                            }
+                            val ringColor = when {
+                                contextPercent >= 80 -> MaterialTheme.colorScheme.error
+                                contextPercent >= 50 -> MaterialTheme.colorScheme.tertiary
+                                else -> MaterialTheme.colorScheme.primary
+                            }
+                            Surface(
+                                onClick = { showContextDialog = true },
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.size(18.dp),
+                                    ) {
+                                        CircularProgressIndicator(
+                                            progress = { 1f },
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+                                        )
+                                        CircularProgressIndicator(
+                                            progress = { contextFraction.coerceAtLeast(if (estimatedTokens > 0) 0.03f else 0f) },
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp,
+                                            color = ringColor,
+                                        )
+                                    }
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = "$contextPercent%",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = ringColor,
+                                    )
+                                }
+                            }
                         }
                     },
                     title = {
@@ -460,11 +555,25 @@ fun ChatScreen(viewModel: ChatViewModel) {
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
-                        items(state.activeSession.messages, key = { it.id }) { msg ->
+                        items(
+                            items = state.activeSession.messages,
+                            key = { it.id },
+                            contentType = { it.role },
+                        ) { msg ->
                             if (msg.role == "user") {
                                 UserMessageBubble(msg)
                             } else {
-                                AssistantMessageBlock(msg = msg, onAbort = { viewModel.stopStreaming() })
+                                val isActivelyStreamingThis = state.isStreaming && msg.id == state.activeSession.messages.lastOrNull()?.id
+                                AssistantMessageBlock(
+                                    msg = msg,
+                                    isStreamingThis = isActivelyStreamingThis,
+                                    onAbort = { viewModel.stopStreaming() },
+                                    onRetry = { viewModel.retryAssistantMessage(msg.id) },
+                                    onFeedback = { isLike ->
+                                        feedbackNote = ""
+                                        feedbackTarget = msg.id to isLike
+                                    },
+                                )
                             }
                         }
                     }
@@ -488,6 +597,80 @@ fun ChatScreen(viewModel: ChatViewModel) {
             selected = state.settings.reasoningEffort,
             onSelect = { viewModel.selectEffort(it) },
             onDismiss = { showEffortSheet = false },
+        )
+    }
+
+    if (showContextDialog) {
+        val fmtUsed = String.format("%,d", estimatedTokens)
+        val fmtLimit = String.format("%,d", contextLimit)
+        AlertDialog(
+            onDismissRequest = { showContextDialog = false },
+            title = { Text("Context Window") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Estimated usage: ~$fmtUsed / $fmtLimit tokens ($contextPercent%).")
+                    if (state.settings.preferencesMemory.isNotBlank()) {
+                        Text(
+                            "Memory active:\n${state.settings.preferencesMemory}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                if (state.activeSession.messages.size > 3 && !state.isStreaming) {
+                    Button(onClick = {
+                        showContextDialog = false
+                        viewModel.triggerCompact()
+                    }) {
+                        Text("Compact chat")
+                    }
+                } else {
+                    TextButton(onClick = { showContextDialog = false }) { Text("Close") }
+                }
+            },
+            dismissButton = {
+                if (state.activeSession.messages.size > 3 && !state.isStreaming) {
+                    TextButton(onClick = { showContextDialog = false }) { Text("Close") }
+                }
+            },
+        )
+    }
+
+    feedbackTarget?.let { (msgId, isLike) ->
+        AlertDialog(
+            onDismissRequest = { feedbackTarget = null },
+            title = { Text(if (isLike) "What did you like?" else "What could be better?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "The assistant will summarize this into your persistent preference memory.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = feedbackNote,
+                        onValueChange = { feedbackNote = it },
+                        placeholder = { Text(if (isLike) "e.g. Concise code with inline plots" else "e.g. Too verbose, skipped details") },
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val note = feedbackNote
+                    feedbackTarget = null
+                    feedbackNote = ""
+                    viewModel.submitFeedback(msgId, isLike, note)
+                }) {
+                    Text("Submit")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { feedbackTarget = null }) { Text("Cancel") }
+            },
         )
     }
 
@@ -567,17 +750,46 @@ private fun GeminiWelcomePane(
     }
 }
 
+private val decodedThumbCache = object : LruCache<String, ImageBitmap>(32) {}
+
+private fun cheapImageKey(base64: String): String {
+    val len = base64.length
+    val head = base64.take(48)
+    val tail = if (len > 48) base64.takeLast(48) else ""
+    return "$len:$head:$tail"
+}
+
+private fun decodeSampledBitmap(base64: String, maxDimPx: Int): ImageBitmap? {
+    return runCatching {
+        val bytes = Base64.decode(base64, Base64.DEFAULT)
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > maxDimPx || bounds.outHeight / sample > maxDimPx) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+        }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+    }.getOrNull()
+}
+
 @Composable
 private fun Base64ImageCard(base64: String, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     var showFullscreen by remember { mutableStateOf(false) }
-    val bitmap = remember(base64) {
-        runCatching {
-            val bytes = Base64.decode(base64, Base64.DEFAULT)
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-        }.getOrNull()
+    val key = remember(base64.length) { cheapImageKey(base64) }
+    val bitmap by produceState<ImageBitmap?>(initialValue = decodedThumbCache.get(key), key1 = key) {
+        if (value == null) {
+            value = withContext(Dispatchers.Default) {
+                decodeSampledBitmap(base64, maxDimPx = 1080)?.also { decodedThumbCache.put(key, it) }
+            }
+        }
     }
-    if (bitmap != null) {
+    val bmp = bitmap
+    if (bmp != null) {
         Surface(
             shape = RoundedCornerShape(14.dp),
             color = MaterialTheme.colorScheme.surfaceVariant,
@@ -585,7 +797,7 @@ private fun Base64ImageCard(base64: String, modifier: Modifier = Modifier) {
         ) {
             Box {
                 Image(
-                    bitmap = bitmap,
+                    bitmap = bmp,
                     contentDescription = "Rendered image (tap to enlarge)",
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
@@ -628,8 +840,13 @@ private fun Base64ImageCard(base64: String, modifier: Modifier = Modifier) {
                         .fillMaxSize()
                         .background(Color.Black.copy(alpha = 0.94f)),
                 ) {
+                    val fullBmp by produceState<ImageBitmap?>(initialValue = bmp, key1 = showFullscreen) {
+                        value = withContext(Dispatchers.Default) {
+                            decodeSampledBitmap(base64, maxDimPx = 2560) ?: bmp
+                        }
+                    }
                     Image(
-                        bitmap = bitmap,
+                        bitmap = fullBmp ?: bmp,
                         contentDescription = "Fullscreen image",
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
@@ -746,8 +963,15 @@ private fun UserMessageBubble(msg: ChatMessage) {
 }
 
 @Composable
-private fun AssistantMessageBlock(msg: ChatMessage, onAbort: () -> Unit) {
+private fun AssistantMessageBlock(
+    msg: ChatMessage,
+    isStreamingThis: Boolean,
+    onAbort: () -> Unit,
+    onRetry: () -> Unit,
+    onFeedback: (Boolean) -> Unit,
+) {
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     var thinkingExpanded by remember(msg.id) { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -764,20 +988,6 @@ private fun AssistantMessageBlock(msg: ChatMessage, onAbort: () -> Unit) {
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(Modifier.weight(1f))
-            if (msg.content.isNotBlank()) {
-                IconButton(
-                    onClick = { clipboard.setText(AnnotatedString(msg.content)) },
-                    modifier = Modifier.size(28.dp),
-                ) {
-                    Icon(
-                        Icons.Rounded.ContentCopy,
-                        contentDescription = "Copy response",
-                        modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
         }
 
         if (msg.reasoning.isNotBlank()) {
@@ -821,7 +1031,7 @@ private fun AssistantMessageBlock(msg: ChatMessage, onAbort: () -> Unit) {
         if (msg.toolEvents.isNotEmpty()) {
             Spacer(Modifier.height(6.dp))
             ToolEventsSummaryChip(events = msg.toolEvents, onAbort = onAbort)
-            val allImages = msg.toolEvents.flatMap { it.imagesBase64 }
+            val allImages = remember(msg.toolEvents) { msg.toolEvents.flatMap { it.imagesBase64 } }
             if (allImages.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -842,6 +1052,81 @@ private fun AssistantMessageBlock(msg: ChatMessage, onAbort: () -> Unit) {
         } else if (msg.content.isNotBlank()) {
             SelectionContainer {
                 RichMarkdownMessage(text = msg.content)
+            }
+        }
+
+        // Action row under completed assistant response: Copy, Retry, Share, Like, Dislike
+        if (!isStreamingThis && msg.content.isNotBlank()) {
+            Spacer(Modifier.height(4.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                IconButton(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(msg.content))
+                        Toast.makeText(context, "Copied response", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.ContentCopy,
+                        contentDescription = "Copy",
+                        modifier = Modifier.size(17.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                IconButton(
+                    onClick = onRetry,
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.Refresh,
+                        contentDescription = "Retry",
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, msg.content)
+                        }
+                        context.startActivity(Intent.createChooser(shareIntent, "Share response"))
+                    },
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.Share,
+                        contentDescription = "Share",
+                        modifier = Modifier.size(17.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+                IconButton(
+                    onClick = { onFeedback(true) },
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.ThumbUp,
+                        contentDescription = "Like",
+                        modifier = Modifier.size(17.dp),
+                        tint = if (msg.feedback == "like") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                IconButton(
+                    onClick = { onFeedback(false) },
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.ThumbDown,
+                        contentDescription = "Dislike",
+                        modifier = Modifier.size(17.dp),
+                        tint = if (msg.feedback == "dislike") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
     }
