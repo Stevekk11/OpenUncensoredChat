@@ -1,9 +1,11 @@
 package com.openuncensored.chat.ui
 
 import android.annotation.SuppressLint
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import java.util.concurrent.ConcurrentHashMap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -98,8 +100,11 @@ fun RichMarkdownMessage(text: String) {
                             modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                         )
                     } else {
+                        val annotated = remember(block.text, codeBg, primaryColor) {
+                            formatInlineRichText(block.text, codeBg, primaryColor)
+                        }
                         Text(
-                            text = formatInlineRichText(block.text, codeBg, primaryColor),
+                            text = annotated,
                             style = style,
                             modifier = Modifier.padding(top = 4.dp),
                         )
@@ -198,8 +203,11 @@ fun RichMarkdownMessage(text: String) {
                                 modifier = Modifier.weight(1f),
                             )
                         } else {
+                            val annotated = remember(block.text, codeBg, primaryColor) {
+                                formatInlineRichText(block.text, codeBg, primaryColor)
+                            }
                             Text(
-                                text = formatInlineRichText(block.text, codeBg, primaryColor),
+                                text = annotated,
                                 style = MaterialTheme.typography.bodyMedium.copy(fontStyle = FontStyle.Italic),
                                 color = onSurfaceVariant,
                             )
@@ -229,8 +237,11 @@ fun RichMarkdownMessage(text: String) {
                                 modifier = Modifier.weight(1f),
                             )
                         } else {
+                            val annotated = remember(block.text, codeBg, primaryColor) {
+                                formatInlineRichText(block.text, codeBg, primaryColor)
+                            }
                             Text(
-                                text = formatInlineRichText(block.text, codeBg, primaryColor),
+                                text = annotated,
                                 style = MaterialTheme.typography.bodyLarge,
                                 lineHeight = 24.sp,
                                 modifier = Modifier.weight(1f),
@@ -290,8 +301,11 @@ fun RichMarkdownMessage(text: String) {
                             modifier = Modifier.fillMaxWidth(),
                         )
                     } else {
+                        val annotated = remember(block.text, codeBg, primaryColor) {
+                            formatInlineRichText(block.text, codeBg, primaryColor)
+                        }
                         Text(
-                            text = formatInlineRichText(block.text, codeBg, primaryColor),
+                            text = annotated,
                             style = MaterialTheme.typography.bodyLarge,
                             lineHeight = 24.sp,
                         )
@@ -345,6 +359,8 @@ private fun markdownWithLatexToHtml(text: String): String {
     }
     return html
 }
+
+private val katexHeightCache = ConcurrentHashMap<Int, Int>()
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -453,7 +469,10 @@ private fun KatexWebBlock(
         """.trimIndent()
     }
 
-    var heightDp by remember(htmlDoc) { mutableStateOf(if (isDisplayMathOnly) 52 else 28) }
+    val cacheKey = remember(htmlDoc) { htmlDoc.hashCode() }
+    var heightDp by remember(cacheKey) {
+        mutableStateOf(katexHeightCache[cacheKey] ?: if (isDisplayMathOnly) 56 else 32)
+    }
 
     AndroidView(
         modifier = modifier.height(heightDp.dp),
@@ -464,8 +483,11 @@ private fun KatexWebBlock(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                 )
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                overScrollMode = View.OVER_SCROLL_NEVER
                 isVerticalScrollBarEnabled = false
                 isHorizontalScrollBarEnabled = false
+                isNestedScrollingEnabled = false
                 settings.javaScriptEnabled = true
                 settings.allowFileAccess = true
                 settings.loadWithOverviewMode = false
@@ -475,8 +497,11 @@ private fun KatexWebBlock(
                         @JavascriptInterface
                         fun onHeight(px: Int) {
                             post {
-                                if (px > 0 && px != heightDp) {
-                                    heightDp = px
+                                if (px > 0) {
+                                    katexHeightCache[cacheKey] = px
+                                    if (px != heightDp) {
+                                        heightDp = px
+                                    }
                                 }
                             }
                         }
@@ -492,6 +517,10 @@ private fun KatexWebBlock(
                 webView.tag = htmlDoc
                 webView.loadDataWithBaseURL("file:///android_asset/katex/", htmlDoc, "text/html", "UTF-8", null)
             }
+        },
+        onRelease = { webView ->
+            webView.stopLoading()
+            webView.destroy()
         },
     )
 }
