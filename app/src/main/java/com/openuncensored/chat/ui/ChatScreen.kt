@@ -375,50 +375,8 @@ fun ChatScreen(viewModel: ChatViewModel) {
                         containerColor = MaterialTheme.colorScheme.surface,
                     ),
                     navigationIcon = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                                Icon(Icons.Rounded.Menu, contentDescription = "History")
-                            }
-                            val ringColor = when {
-                                contextPercent >= 80 -> MaterialTheme.colorScheme.error
-                                contextPercent >= 50 -> MaterialTheme.colorScheme.tertiary
-                                else -> MaterialTheme.colorScheme.primary
-                            }
-                            Surface(
-                                onClick = { showContextDialog = true },
-                                shape = RoundedCornerShape(999.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier.size(18.dp),
-                                    ) {
-                                        CircularProgressIndicator(
-                                            progress = { 1f },
-                                            modifier = Modifier.size(18.dp),
-                                            strokeWidth = 2.dp,
-                                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
-                                        )
-                                        CircularProgressIndicator(
-                                            progress = { contextFraction.coerceAtLeast(if (estimatedTokens > 0) 0.03f else 0f) },
-                                            modifier = Modifier.size(18.dp),
-                                            strokeWidth = 2.dp,
-                                            color = ringColor,
-                                        )
-                                    }
-                                    Spacer(Modifier.width(4.dp))
-                                    Text(
-                                        text = "$contextPercent%",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = ringColor,
-                                    )
-                                }
-                            }
+                        IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                            Icon(Icons.Rounded.Menu, contentDescription = "History")
                         }
                     },
                     title = {
@@ -549,30 +507,78 @@ fun ChatScreen(viewModel: ChatViewModel) {
                         },
                     )
                 } else {
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.weight(1f).fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                    ) {
-                        items(
-                            items = state.activeSession.messages,
-                            key = { it.id },
-                            contentType = { it.role },
-                        ) { msg ->
-                            if (msg.role == "user") {
-                                UserMessageBubble(msg)
-                            } else {
-                                val isActivelyStreamingThis = state.isStreaming && msg.id == state.activeSession.messages.lastOrNull()?.id
-                                AssistantMessageBlock(
-                                    msg = msg,
-                                    isStreamingThis = isActivelyStreamingThis,
-                                    onAbort = { viewModel.stopStreaming() },
-                                    onRetry = { viewModel.retryAssistantMessage(msg.id) },
-                                    onFeedback = { isLike ->
-                                        feedbackNote = ""
-                                        feedbackTarget = msg.id to isLike
-                                    },
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 46.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            items(
+                                items = state.activeSession.messages,
+                                key = { it.id },
+                                contentType = { it.role },
+                            ) { msg ->
+                                if (msg.role == "user") {
+                                    UserMessageBubble(msg)
+                                } else {
+                                    val isActivelyStreamingThis = state.isStreaming && msg.id == state.activeSession.messages.lastOrNull()?.id
+                                    AssistantMessageBlock(
+                                        msg = msg,
+                                        isStreamingThis = isActivelyStreamingThis,
+                                        onAbort = { viewModel.stopStreaming() },
+                                        onRetry = { viewModel.retryAssistantMessage(msg.id) },
+                                        onFeedback = { isLike ->
+                                            feedbackNote = ""
+                                            feedbackTarget = msg.id to isLike
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        // Floating round context badge at top-left below the top bar (doesn't extend header/notch)
+                        val ringColor = when {
+                            contextPercent >= 80 -> MaterialTheme.colorScheme.error
+                            contextPercent >= 50 -> MaterialTheme.colorScheme.tertiary
+                            else -> MaterialTheme.colorScheme.primary
+                        }
+                        Surface(
+                            onClick = { showContextDialog = true },
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.92f),
+                            shadowElevation = 2.dp,
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(start = 14.dp, top = 6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.size(22.dp),
+                                ) {
+                                    CircularProgressIndicator(
+                                        progress = { 1f },
+                                        modifier = Modifier.size(22.dp),
+                                        strokeWidth = 2.5.dp,
+                                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+                                    )
+                                    CircularProgressIndicator(
+                                        progress = { contextFraction.coerceAtLeast(if (estimatedTokens > 0) 0.03f else 0f) },
+                                        modifier = Modifier.size(22.dp),
+                                        strokeWidth = 2.5.dp,
+                                        color = ringColor,
+                                    )
+                                }
+                                Spacer(Modifier.width(7.dp))
+                                Text(
+                                    text = "$contextPercent%",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ringColor,
                                 )
                             }
                         }
