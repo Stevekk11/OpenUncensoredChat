@@ -41,6 +41,7 @@ data class ChatMessage(
     val reasoning: String = "",
     val attachments: List<AttachedItem> = emptyList(),
     val toolEvents: List<ToolEvent> = emptyList(),
+    val feedback: String? = null, // "like" or "dislike"
     val timestamp: Long = System.currentTimeMillis(),
 )
 
@@ -88,6 +89,7 @@ data class AppSettings(
     val mcpBearerToken: String = "",
     val systemPrompt: String = "",
     val learnedSkills: List<String> = emptyList(),
+    val preferencesMemory: String = "",
 )
 
 const val DEFAULT_BASE_URL = "https://api.openuncensored.com/v1"
