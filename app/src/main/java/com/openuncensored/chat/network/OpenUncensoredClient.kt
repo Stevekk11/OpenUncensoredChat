@@ -131,6 +131,11 @@ object OpenUncensoredClient {
             if (settings.systemPrompt.isNotBlank()) {
                 appendLine(settings.systemPrompt.trim())
             }
+            if (settings.preferencesMemory.isNotBlank()) {
+                appendLine("<user_preferences>")
+                appendLine(settings.preferencesMemory.trim())
+                appendLine("</user_preferences>")
+            }
             if (settings.learnedSkills.isNotEmpty()) {
                 appendLine("<learned_skills>")
                 settings.learnedSkills.forEachIndexed { i, skill ->
@@ -343,6 +348,99 @@ object OpenUncensoredClient {
                     put("content", res.text)
                 }
             }
+        }
+    }
+
+    suspend fun createSkillFromNote(
+        settings: AppSettings,
+        userNote: String,
+    ): String = withContext(Dispatchers.IO) {
+        val cleanBase = settings.baseUrl.trimEnd('/')
+        val payload = buildJsonObject {
+            put("model", settings.selectedModel)
+            put("stream", false)
+            put("thinking", buildJsonObject { put("type", "disabled") })
+            put("messages", buildJsonArray {
+                add(buildJsonObject {
+                    put("role", "system")
+                    put("content", "You convert a user's rough note into a concise, reusable AI skill instruction. Output ONLY the finished skill (no preamble) in this format:\n**<Short Skill Title>**: <1-3 crisp, actionable rules the assistant must follow in future conversations>.")
+                })
+                add(buildJsonObject {
+                    put("role", "user")
+                    put("content", "Create a reusable skill from this note:\n$userNote")
+                })
+            })
+        }
+        val req = Request.Builder()
+            .url("$cleanBase/chat/completions")
+            .header("Authorization", "Bearer ${settings.apiKey.trim()}")
+            .post(payload.toString().toRequestBody(mediaType))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Skill creation failed (HTTP ${resp.code}): ${raw.take(200)}")
+            }
+            val root = json.parseToJsonElement(raw).jsonObject
+            root["choices"]?.jsonArray?.firstOrNull()?.jsonObject
+                ?.get("message")?.jsonObject
+                ?.get("content")?.jsonPrimitive?.content
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: error("Empty skill returned.")
+        }
+    }
+
+    suspend fun updatePreferencesMemory(
+        settings: AppSettings,
+        isLike: Boolean,
+        assistantSnippet: String,
+        userFeedback: String,
+    ): String = withContext(Dispatchers.IO) {
+        val cleanBase = settings.baseUrl.trimEnd('/')
+        val sentiment = if (isLike) "LIKED" else "DISLIKED"
+        val prompt = buildString {
+            appendLine("Current user preference memory:")
+            appendLine(settings.preferencesMemory.ifBlank { "(empty)" })
+            appendLine()
+            appendLine("New feedback: User $sentiment a response.")
+            appendLine("User's explanation: $userFeedback")
+            appendLine("Assistant snippet: ${assistantSnippet.take(700)}")
+            appendLine()
+            append("Rewrite the complete updated preference memory as concise bullet points under two sections: 'Likes:' and 'Dislikes:'. Keep only durable, helpful preferences. Output ONLY the updated memory text.")
+        }
+        val payload = buildJsonObject {
+            put("model", settings.selectedModel)
+            put("stream", false)
+            put("thinking", buildJsonObject { put("type", "disabled") })
+            put("messages", buildJsonArray {
+                add(buildJsonObject {
+                    put("role", "system")
+                    put("content", "You maintain a compact memory summary of what the user likes and dislikes in AI responses.")
+                })
+                add(buildJsonObject {
+                    put("role", "user")
+                    put("content", prompt)
+                })
+            })
+        }
+        val req = Request.Builder()
+            .url("$cleanBase/chat/completions")
+            .header("Authorization", "Bearer ${settings.apiKey.trim()}")
+            .post(payload.toString().toRequestBody(mediaType))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Memory update failed (HTTP ${resp.code}): ${raw.take(200)}")
+            }
+            val root = json.parseToJsonElement(raw).jsonObject
+            root["choices"]?.jsonArray?.firstOrNull()?.jsonObject
+                ?.get("message")?.jsonObject
+                ?.get("content")?.jsonPrimitive?.content
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: error("Empty memory summary returned.")
         }
     }
 
