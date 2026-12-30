@@ -29,6 +29,9 @@ data class GitFileChange(
     val added: Int = 0,
     val deleted: Int = 0,
     val status: String = "M", // M = modified, A = added/untracked, D = deleted, R = renamed
+    val beforeHead: String = "",
+    val afterHead: String = "",
+    val diff: String = "", // Optional inline unified diff snapshot (works offline & after commits)
 ) {
     val displayName: String get() = path.substringAfterLast('/')
     val summary: String get() = "$displayName +$added -$deleted"

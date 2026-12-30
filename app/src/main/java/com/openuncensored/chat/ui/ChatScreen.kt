@@ -1652,11 +1652,24 @@ private fun GitDiffSheet(
 ) {
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
-    var diffText by remember(change.repo, change.path) { mutableStateOf<String?>(null) }
+    var diffText by remember(change.repo, change.path, change.diff) {
+        mutableStateOf<String?>(change.diff.takeIf { it.isNotBlank() })
+    }
     var errorText by remember(change.repo, change.path) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(change.repo, change.path) {
-        McpClient.fetchGitDiff(serverUrl, bearerToken, change.repo, change.path)
+    LaunchedEffect(change.repo, change.path, change.beforeHead, change.afterHead, change.diff) {
+        if (change.diff.isNotBlank()) {
+            diffText = change.diff
+            return@LaunchedEffect
+        }
+        McpClient.fetchGitDiff(
+            serverUrl = serverUrl,
+            bearerToken = bearerToken,
+            repo = change.repo,
+            path = change.path,
+            beforeHead = change.beforeHead,
+            afterHead = change.afterHead,
+        )
             .onSuccess { diffText = it }
             .onFailure { errorText = it.message ?: "Failed to load diff" }
     }

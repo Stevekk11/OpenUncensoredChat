@@ -346,6 +346,9 @@ object McpClient {
                     added = o["added"]?.jsonPrimitive?.intOrNull ?: 0,
                     deleted = o["deleted"]?.jsonPrimitive?.intOrNull ?: 0,
                     status = o["status"]?.jsonPrimitive?.content ?: "M",
+                    beforeHead = o["beforeHead"]?.jsonPrimitive?.content.orEmpty(),
+                    afterHead = o["afterHead"]?.jsonPrimitive?.content.orEmpty(),
+                    diff = o["diff"]?.jsonPrimitive?.content.orEmpty(),
                 )
             }
             CallResult(text = combinedText, imagesBase64 = images, gitChanges = changes, isError = isError)
@@ -359,6 +362,8 @@ object McpClient {
         bearerToken: String,
         repo: String,
         path: String,
+        beforeHead: String = "",
+        afterHead: String = "",
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val base = serverBaseUrl(serverUrl)
@@ -366,6 +371,8 @@ object McpClient {
             val body = buildJsonObject {
                 put("repo", repo)
                 put("path", path)
+                if (beforeHead.isNotBlank()) put("beforeHead", beforeHead)
+                if (afterHead.isNotBlank()) put("afterHead", afterHead)
             }
             val reqBuilder = Request.Builder()
                 .url("$base/git/diff")
