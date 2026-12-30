@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -1736,35 +1737,38 @@ private fun GitDiffSheet(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                else -> Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 480.dp)
-                            .horizontalScroll(rememberScrollState()),
-                        contentPadding = PaddingValues(10.dp),
+                else -> {
+                    val diffLines = remember(text) { text.lines() }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        items(text.lines()) { line ->
-                            val color = when {
-                                line.startsWith("+++") || line.startsWith("---") -> MaterialTheme.colorScheme.onSurfaceVariant
-                                line.startsWith("@@") -> MaterialTheme.colorScheme.tertiary
-                                line.startsWith("+") -> Color(0xFF2E7D32)
-                                line.startsWith("-") -> MaterialTheme.colorScheme.error
-                                line.startsWith("diff ") || line.startsWith("index ") -> MaterialTheme.colorScheme.onSurfaceVariant
-                                else -> MaterialTheme.colorScheme.onSurface
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 480.dp)
+                                .horizontalScroll(rememberScrollState()),
+                            contentPadding = PaddingValues(10.dp),
+                        ) {
+                            itemsIndexed(diffLines, key = { idx, _ -> idx }) { _, line ->
+                                val color = when {
+                                    line.startsWith("+++") || line.startsWith("---") -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    line.startsWith("@@") -> MaterialTheme.colorScheme.tertiary
+                                    line.startsWith("+") -> Color(0xFF2E7D32)
+                                    line.startsWith("-") -> MaterialTheme.colorScheme.error
+                                    line.startsWith("diff ") || line.startsWith("index ") -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    else -> MaterialTheme.colorScheme.onSurface
+                                }
+                                Text(
+                                    text = line.ifEmpty { " " },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = color,
+                                    softWrap = false,
+                                    maxLines = 1,
+                                )
                             }
-                            Text(
-                                text = line.ifEmpty { " " },
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace,
-                                color = color,
-                                softWrap = false,
-                                maxLines = 1,
-                            )
                         }
                     }
                 }
