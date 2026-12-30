@@ -15,10 +15,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -187,6 +190,10 @@ fun SettingsDialog(
     var mcpUrl by remember(settings) { mutableStateOf(settings.mcpServerUrl) }
     var mcpToken by remember(settings) { mutableStateOf(settings.mcpBearerToken) }
     var systemPrompt by remember(settings) { mutableStateOf(settings.systemPrompt) }
+    var preferencesMemory by remember(settings) { mutableStateOf(settings.preferencesMemory) }
+    var learnedSkills by remember(settings) { mutableStateOf(settings.learnedSkills) }
+    var editingSkillIndex by remember { mutableStateOf<Int?>(null) } // -1 = adding new
+    var skillDraftText by remember { mutableStateOf("") }
     var maxToolRounds by remember(settings) { mutableStateOf(settings.maxToolRounds.coerceIn(5, 100)) }
     var showKey by remember { mutableStateOf(false) }
     var copiedScript by remember { mutableStateOf(false) }
@@ -260,6 +267,104 @@ fun SettingsDialog(
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "Memory & Learned Skills",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (preferencesMemory.isNotBlank()) {
+                            TextButton(onClick = { preferencesMemory = "" }) {
+                                Text("Clear memory")
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = preferencesMemory,
+                        onValueChange = { preferencesMemory = it },
+                        label = { Text("Preference memory") },
+                        placeholder = { Text("Updated automatically from Like/Dislike or edit here") },
+                        minLines = 2,
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "Learned skills (${learnedSkills.size})",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            if (learnedSkills.isNotEmpty()) {
+                                TextButton(onClick = { learnedSkills = emptyList() }) {
+                                    Text("Clear all")
+                                }
+                            }
+                            TextButton(onClick = {
+                                skillDraftText = ""
+                                editingSkillIndex = -1
+                            }) {
+                                Icon(Icons.Rounded.Add, contentDescription = null)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Add")
+                            }
+                        }
+                    }
+                    if (learnedSkills.isEmpty()) {
+                        Text(
+                            "No learned skills yet. Use /learn <thing> in chat or tap Add.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            learnedSkills.forEachIndexed { idx, skill ->
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 10.dp, end = 2.dp, top = 6.dp, bottom = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = skill,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 3,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        IconButton(onClick = {
+                                            skillDraftText = skill
+                                            editingSkillIndex = idx
+                                        }) {
+                                            Icon(Icons.Rounded.Edit, contentDescription = "Edit skill")
+                                        }
+                                        IconButton(onClick = {
+                                            learnedSkills = learnedSkills.toMutableList().also { it.removeAt(idx) }
+                                        }) {
+                                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete skill")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -303,6 +408,8 @@ fun SettingsDialog(
                                 mcpServerUrl = mcpUrl.trim(),
                                 mcpBearerToken = mcpToken.trim(),
                                 systemPrompt = systemPrompt,
+                                preferencesMemory = preferencesMemory.trim(),
+                                learnedSkills = learnedSkills,
                             ),
                         )
                         onTestMcp()
@@ -390,6 +497,8 @@ fun SettingsDialog(
                         mcpServerUrl = mcpUrl.trim(),
                         mcpBearerToken = mcpToken.trim(),
                         systemPrompt = systemPrompt,
+                        preferencesMemory = preferencesMemory.trim(),
+                        learnedSkills = learnedSkills,
                         maxToolRounds = maxToolRounds.coerceIn(5, 100),
                     ),
                 )
@@ -402,4 +511,41 @@ fun SettingsDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
+
+    editingSkillIndex?.let { idx ->
+        AlertDialog(
+            onDismissRequest = { editingSkillIndex = null },
+            title = { Text(if (idx < 0) "Add skill" else "Edit skill #${idx + 1}") },
+            text = {
+                OutlinedTextField(
+                    value = skillDraftText,
+                    onValueChange = { skillDraftText = it },
+                    placeholder = { Text("Concise reusable instruction for the assistant…") },
+                    minLines = 3,
+                    maxLines = 8,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = skillDraftText.isNotBlank(),
+                    onClick = {
+                        val cleaned = skillDraftText.trim()
+                        learnedSkills = if (idx < 0) {
+                            learnedSkills + cleaned
+                        } else {
+                            learnedSkills.toMutableList().also { it[idx] = cleaned }
+                        }
+                        editingSkillIndex = null
+                        skillDraftText = ""
+                    },
+                ) {
+                    Text(if (idx < 0) "Add" else "Update")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingSkillIndex = null }) { Text("Cancel") }
+            },
+        )
+    }
 }
