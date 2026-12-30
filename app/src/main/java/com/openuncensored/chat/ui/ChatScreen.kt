@@ -584,7 +584,7 @@ fun ChatScreen(viewModel: ChatViewModel) {
                         }
 
                         // Floating "Answer now" pill at bottom-middle while streaming
-                        AnimatedVisibility(
+                        androidx.compose.animation.AnimatedVisibility(
                             visible = state.isStreaming,
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
