@@ -177,6 +177,26 @@ object OpenUncensoredClient {
                        - Keep `mcp_run_shell` commands fast and non-interactive (always pass `-y` to `pkg`/`apt`).
                        - Prefer `mcp_run_python` over `mcp_run_shell` for math, data analysis, and plotting.
                     </skill>
+
+                    <skill name="git-and-gh">
+                    Use `git` and the GitHub CLI (`gh`) via `mcp_run_shell` when working with repositories or GitHub.
+                    1. Availability & installation:
+                       - Check first if they are installed: `command -v git gh`.
+                       - If either is missing, install it non-interactively in Termux:
+                         `pkg install -y git` (for `git`) and/or `pkg install -y gh` (for `gh`).
+                    2. Authentication & checks:
+                       - Check `gh auth status` if a GitHub command fails with auth errors. If not logged in, tell the user to run `gh auth login` directly in Termux (do NOT attempt interactive login via `mcp_run_shell`). Never print, log, or commit tokens or `.env`/secret files.
+                       - Set `GIT_TERMINAL_PROMPT=0` and `GH_PROMPT_DISABLED=1` when running non-interactive commands so they fail fast instead of hanging for input.
+                    3. Using `gh` non-interactively:
+                       - Always pass explicit flags (no interactive prompts): e.g. `gh repo view owner/repo`, `gh issue list --repo owner/repo --limit 20`, `gh pr list --repo owner/repo`, `gh run list --repo owner/repo --limit 10`, `gh run view <id> --log-failed`.
+                       - For structured output use `--json field1,field2` (e.g. `gh repo list --json name,url,isPrivate`).
+                       - Use `gh api <endpoint>` for REST queries not covered by subcommands (always pass `--paginate` only when needed).
+                    4. Using `git` cleanly on Termux:
+                       - Keep repos under `${'$'}HOME` (avoid `/sdcard` for `.git` directories due to Android filesystem permissions).
+                       - Use `git clone --depth 1 <url>` when you only need the latest snapshot to save storage and time.
+                       - Always inspect `git status` and `git diff` before staging/committing; never force-push or rewrite remote history unless the user explicitly asks.
+                       - Use explicit commit messages (`git commit -m "..."`) and avoid interactive commands (`git rebase -i`, `git add -p`, pagers — pass `--no-pager`, e.g. `git --no-pager log -n 10 --oneline`).
+                    </skill>
                     """.trimIndent(),
                 )
             }

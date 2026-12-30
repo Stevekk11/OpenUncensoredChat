@@ -55,6 +55,88 @@ object McpClient {
         val isError: Boolean = false,
     )
 
+    data class DirEntry(
+        val name: String,
+        val isDir: Boolean,
+        val sizeBytes: Long,
+    )
+
+    data class PwdListing(
+        val path: String,
+        val entries: List<DirEntry>,
+    )
+
+    suspend fun listWorkingDirectory(
+        serverUrl: String,
+        bearerToken: String,
+        targetPath: String? = null,
+    ): Result<PwdListing> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = serverUrl.trim()
+            if (url.isEmpty()) error("MCP server URL is empty.")
+            val pathExpr = if (targetPath.isNullOrBlank()) {
+                "os.getcwd()"
+            } else {
+                val escaped = targetPath
+                    .replace("\\", "\\\\")
+                    .replace("\"", "\\\"")
+                "os.path.abspath(os.path.expanduser(\"$escaped\"))"
+            }
+            val pyCode = buildString {
+                appendLine("import json, os")
+                appendLine("target = $pathExpr")
+                appendLine("items = []")
+                appendLine("with os.scandir(target) as it:")
+                appendLine("    for e in it:")
+                appendLine("        try:")
+                appendLine("            is_dir = e.is_dir(follow_symlinks=True)")
+                appendLine("            sz = 0 if is_dir else e.stat(follow_symlinks=True).st_size")
+                appendLine("        except Exception:")
+                appendLine("            is_dir = False")
+                appendLine("            sz = 0")
+                appendLine("        items.append({'name': e.name, 'isDir': is_dir, 'sizeBytes': int(sz)})")
+                appendLine("items.sort(key=lambda x: (not x['isDir'], x['name'].lower()))")
+                appendLine("print(json.dumps({'path': target, 'entries': items}))")
+            }
+            val payload = buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("id", rpcId.getAndIncrement())
+                put("method", "tools/call")
+                put("params", buildJsonObject {
+                    put("name", "run_python")
+                    put("arguments", buildJsonObject {
+                        put("code", pyCode)
+                    })
+                })
+            }
+            val resp = postRpc(url, bearerToken, payload, longRunning = false)
+            val errObj = resp["error"]?.jsonObject
+            if (errObj != null) {
+                error(errObj["message"]?.jsonPrimitive?.content ?: errObj.toString())
+            }
+            val resultObj = resp["result"]?.jsonObject ?: error("Empty MCP response")
+            val isError = resultObj["isError"]?.jsonPrimitive?.content == "true"
+            val text = resultObj["content"]?.jsonArray
+                ?.mapNotNull { runCatching { it.jsonObject["text"]?.jsonPrimitive?.content }.getOrNull() }
+                ?.joinToString("\n")
+                ?.trim()
+                .orEmpty()
+            if (isError) error(text.ifBlank { "Directory listing failed" })
+            val jsonLine = text.lines().lastOrNull { it.trimStart().startsWith("{") }
+                ?: error(text.ifBlank { "No directory output returned" })
+            val obj = json.parseToJsonElement(jsonLine).jsonObject
+            val path = obj["path"]?.jsonPrimitive?.content ?: targetPath.orEmpty()
+            val entries = obj["entries"]?.jsonArray.orEmpty().mapNotNull { elem ->
+                val o = runCatching { elem.jsonObject }.getOrNull() ?: return@mapNotNull null
+                val name = o["name"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                val isDir = o["isDir"]?.jsonPrimitive?.content == "true"
+                val size = o["sizeBytes"]?.jsonPrimitive?.longOrNull ?: 0L
+                DirEntry(name = name, isDir = isDir, sizeBytes = size)
+            }
+            PwdListing(path = path, entries = entries)
+        }
+    }
+
     suspend fun connectAndListTools(serverUrl: String, bearerToken: String): ConnectionResult =
         withContext(Dispatchers.IO) {
             val url = serverUrl.trim()
