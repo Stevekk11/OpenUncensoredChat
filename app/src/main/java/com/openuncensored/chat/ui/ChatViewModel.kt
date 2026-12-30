@@ -21,6 +21,7 @@ import com.openuncensored.chat.data.ChatSession
 import com.openuncensored.chat.data.ChatStore
 import com.openuncensored.chat.data.CreditsInfo
 import com.openuncensored.chat.data.FALLBACK_MODELS
+import com.openuncensored.chat.data.GitFileChange
 import com.openuncensored.chat.data.McpToolDef
 import com.openuncensored.chat.data.ModelInfo
 import com.openuncensored.chat.data.ReasoningEffort
@@ -580,7 +581,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 msg.copy(toolEvents = msg.toolEvents + ToolEvent(id = id, name = name, arguments = args, isRunning = true))
                             }
                         },
-                        onToolFinish = { id, result, imagesBase64, isError ->
+                        onToolFinish = { id, result, imagesBase64, gitChanges, isError ->
                             mutateAssistant(assistantId) { msg ->
                                 msg.copy(
                                     toolEvents = msg.toolEvents.map { ev ->
@@ -588,6 +589,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                             ev.copy(
                                                 result = result,
                                                 imagesBase64 = imagesBase64,
+                                                gitChanges = gitChanges,
                                                 isRunning = false,
                                                 isError = isError,
                                             )

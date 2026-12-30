@@ -54,7 +54,9 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
@@ -147,7 +149,9 @@ import com.openuncensored.chat.data.AttachedItem
 import com.openuncensored.chat.data.ChatMessage
 import com.openuncensored.chat.data.CreditsInfo
 import com.openuncensored.chat.data.ReasoningEffort
+import com.openuncensored.chat.data.GitFileChange
 import com.openuncensored.chat.data.ToolEvent
+import com.openuncensored.chat.network.McpClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -166,6 +170,7 @@ fun ChatScreen(viewModel: ChatViewModel) {
     var showEffortSheet by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(state.settings.apiKey.isBlank()) }
     var showContextDialog by remember { mutableStateOf(false) }
+    var diffTarget by remember { mutableStateOf<GitFileChange?>(null) }
     var feedbackTarget by remember { mutableStateOf<Pair<String, Boolean>?>(null) } // (msgId, isLike)
     var feedbackNote by remember { mutableStateOf("") }
     var editTargetMsg by remember { mutableStateOf<ChatMessage?>(null) }
@@ -550,6 +555,7 @@ fun ChatScreen(viewModel: ChatViewModel) {
                                         msg = msg,
                                         isStreamingThis = isActivelyStreamingThis,
                                         onAbort = { viewModel.abortCurrentToolCall() },
+                                        onOpenDiff = { change -> diffTarget = change },
                                         onRetry = { viewModel.retryAssistantMessage(msg.id) },
                                         onFeedback = { isLike ->
                                             feedbackNote = ""
@@ -660,6 +666,16 @@ fun ChatScreen(viewModel: ChatViewModel) {
             selected = state.settings.reasoningEffort,
             onSelect = { viewModel.selectEffort(it) },
             onDismiss = { showEffortSheet = false },
+        )
+    }
+
+    val pendingDiff = diffTarget
+    if (pendingDiff != null) {
+        GitDiffSheet(
+            change = pendingDiff,
+            serverUrl = state.settings.mcpServerUrl,
+            bearerToken = state.settings.mcpBearerToken,
+            onDismiss = { diffTarget = null },
         )
     }
 
@@ -1328,6 +1344,7 @@ private fun AssistantMessageBlock(
     msg: ChatMessage,
     isStreamingThis: Boolean,
     onAbort: () -> Unit,
+    onOpenDiff: (GitFileChange) -> Unit,
     onRetry: () -> Unit,
     onFeedback: (Boolean) -> Unit,
 ) {
@@ -1392,6 +1409,13 @@ private fun AssistantMessageBlock(
         if (msg.toolEvents.isNotEmpty()) {
             Spacer(Modifier.height(6.dp))
             ToolEventsSummaryChip(events = msg.toolEvents, onAbort = onAbort)
+            val fileChanges = remember(msg.toolEvents) {
+                msg.toolEvents.flatMap { it.gitChanges }.distinctBy { it.repo to it.path }
+            }
+            if (fileChanges.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                GitChangesRow(changes = fileChanges, onOpenDiff = onOpenDiff)
+            }
             val allImages = remember(msg.toolEvents) { msg.toolEvents.flatMap { it.imagesBase64 } }
             if (allImages.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
@@ -1541,6 +1565,208 @@ private fun AssistantMessageBlock(
                         modifier = Modifier.size(17.dp),
                         tint = if (msg.feedback == "dislike") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GitChangesRow(
+    changes: List<GitFileChange>,
+    onOpenDiff: (GitFileChange) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                Icons.Rounded.Description,
+                contentDescription = null,
+                modifier = Modifier.size(14.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = if (changes.size == 1) "1 file changed" else "${changes.size} files changed",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            changes.forEach { change ->
+                Surface(
+                    onClick = { onOpenDiff(change) },
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.75f),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = change.displayName,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "+${change.added}",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = FontFamily.Monospace,
+                            color = Color(0xFF2E7D32),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "-${change.deleted}",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Icon(
+                            Icons.Rounded.ChevronRight,
+                            contentDescription = "View diff",
+                            modifier = Modifier.size(14.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GitDiffSheet(
+    change: GitFileChange,
+    serverUrl: String,
+    bearerToken: String,
+    onDismiss: () -> Unit,
+) {
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    var diffText by remember(change.repo, change.path) { mutableStateOf<String?>(null) }
+    var errorText by remember(change.repo, change.path) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(change.repo, change.path) {
+        McpClient.fetchGitDiff(serverUrl, bearerToken, change.repo, change.path)
+            .onSuccess { diffText = it }
+            .onFailure { errorText = it.message ?: "Failed to load diff" }
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = change.displayName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = change.path,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 2,
+                    )
+                }
+                Text(
+                    text = "+${change.added}",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontFamily = FontFamily.Monospace,
+                    color = Color(0xFF2E7D32),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "-${change.deleted}",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                Spacer(Modifier.width(8.dp))
+                IconButton(
+                    onClick = {
+                        val text = diffText
+                        if (text != null) {
+                            clipboard.setText(AnnotatedString(text))
+                            Toast.makeText(context, "Diff copied", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    enabled = diffText != null,
+                ) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy diff", modifier = Modifier.size(18.dp))
+                }
+            }
+
+            val err = errorText
+            val text = diffText
+            when {
+                err != null -> Text(
+                    text = err,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                text == null -> Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(vertical = 16.dp),
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Text("Loading diff…", style = MaterialTheme.typography.bodySmall)
+                }
+                text.isBlank() -> Text(
+                    text = "No diff available (file may already be committed).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                else -> Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 480.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        contentPadding = PaddingValues(10.dp),
+                    ) {
+                        items(text.lines()) { line ->
+                            val color = when {
+                                line.startsWith("+++") || line.startsWith("---") -> MaterialTheme.colorScheme.onSurfaceVariant
+                                line.startsWith("@@") -> MaterialTheme.colorScheme.tertiary
+                                line.startsWith("+") -> Color(0xFF2E7D32)
+                                line.startsWith("-") -> MaterialTheme.colorScheme.error
+                                line.startsWith("diff ") || line.startsWith("index ") -> MaterialTheme.colorScheme.onSurfaceVariant
+                                else -> MaterialTheme.colorScheme.onSurface
+                            }
+                            Text(
+                                text = line.ifEmpty { " " },
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = color,
+                                softWrap = false,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
             }
         }

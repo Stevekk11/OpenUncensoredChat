@@ -17,6 +17,7 @@ Native Android (Jetpack Compose + Material You) chat client for the [OpenUncenso
   - Built-in `termux-python` skill (prefers `pkg` binaries over `pip` compilation and `$TMPDIR` over `/tmp`)
 - **Attachments** — modern Android Photo Picker (`PickVisualMedia`, gated by model image support) + document picker (`OpenDocument`)
 - **Tappable Links** — any URL the agent writes in a reply is auto-linkified into a tappable, themed link (bare URLs, `[label](url)` links, and links inside KaTeX/math blocks all open in your browser)
+- **Git Diff Chips** — when the agent edits files inside a git repo, a native chip row appears under the reply (`MyFile.py +23 -12`); tap any chip to open the unified diff in a bottom sheet (syntax-colored `+`/`-` lines, monospace, copy button). Backed by the bundled `python_mcp_server.py`, which snapshots the touched repo before/after each `run_shell` / `run_python` call and reports `gitChanges` in the MCP result
 - **Slash Commands** — `/learn <note>` (persistent skills injected into every chat, `/learn clear` to reset) and `/compact` (summarizes older messages to free context)
 
 ## Termux Python MCP Quickstart

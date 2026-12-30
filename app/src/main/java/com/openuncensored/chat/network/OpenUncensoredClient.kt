@@ -1,6 +1,7 @@
 package com.openuncensored.chat.network
 
 import com.openuncensored.chat.data.AppSettings
+import com.openuncensored.chat.data.GitFileChange
 import com.openuncensored.chat.data.ChatMessage
 import com.openuncensored.chat.data.CreditsInfo
 import com.openuncensored.chat.data.FALLBACK_MODELS
@@ -45,7 +46,7 @@ object OpenUncensoredClient {
         val onTextDelta: (String) -> Unit,
         val onReasoningDelta: (String) -> Unit,
         val onToolStart: (id: String, name: String, args: String) -> Unit,
-        val onToolFinish: (id: String, result: String, imagesBase64: List<String>, isError: Boolean) -> Unit,
+        val onToolFinish: (id: String, result: String, imagesBase64: List<String>, gitChanges: List<GitFileChange>, isError: Boolean) -> Unit,
     )
 
     private data class PendingToolCall(
@@ -401,7 +402,7 @@ object OpenUncensoredClient {
                 currentCoroutineContext().ensureActive()
                 if (!didAnswerNow && shouldAnswerNow()) {
                     callbacks.onToolStart(callId, name, args)
-                    callbacks.onToolFinish(callId, "Skipped (Answer now)", emptyList(), true)
+                    callbacks.onToolFinish(callId, "Skipped (Answer now)", emptyList(), emptyList(), true)
                     wireMessages += buildJsonObject {
                         put("role", "tool")
                         put("tool_call_id", callId)
@@ -424,6 +425,7 @@ object OpenUncensoredClient {
                     callId,
                     if (wasToolAborted) "Aborted by user" else res.text,
                     res.imagesBase64,
+                    if (wasToolAborted) emptyList() else res.gitChanges,
                     res.isError,
                 )
                 wireMessages += buildJsonObject {

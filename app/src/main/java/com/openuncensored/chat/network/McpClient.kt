@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.openuncensored.chat.data.GitFileChange
 import com.openuncensored.chat.data.McpToolDef
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -52,6 +53,7 @@ object McpClient {
     data class CallResult(
         val text: String,
         val imagesBase64: List<String> = emptyList(),
+        val gitChanges: List<GitFileChange> = emptyList(),
         val isError: Boolean = false,
     )
 
@@ -335,9 +337,48 @@ object McpClient {
                 }
                 if (isEmpty()) append(resultObj.toString())
             }
-            CallResult(text = combinedText, imagesBase64 = images, isError = isError)
+            val changes = resultObj["gitChanges"]?.jsonArray.orEmpty().mapNotNull { elem ->
+                val o = runCatching { elem.jsonObject }.getOrNull() ?: return@mapNotNull null
+                val path = o["path"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                GitFileChange(
+                    repo = o["repo"]?.jsonPrimitive?.content.orEmpty(),
+                    path = path,
+                    added = o["added"]?.jsonPrimitive?.intOrNull ?: 0,
+                    deleted = o["deleted"]?.jsonPrimitive?.intOrNull ?: 0,
+                    status = o["status"]?.jsonPrimitive?.content ?: "M",
+                )
+            }
+            CallResult(text = combinedText, imagesBase64 = images, gitChanges = changes, isError = isError)
         } catch (e: Exception) {
             CallResult(text = "MCP call failed: ${e.message}", isError = true)
+        }
+    }
+
+    suspend fun fetchGitDiff(
+        serverUrl: String,
+        bearerToken: String,
+        repo: String,
+        path: String,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = serverBaseUrl(serverUrl)
+            if (base.isEmpty()) error("MCP server URL is empty.")
+            val body = buildJsonObject {
+                put("repo", repo)
+                put("path", path)
+            }
+            val reqBuilder = Request.Builder()
+                .url("$base/git/diff")
+                .post(body.toString().toRequestBody(mediaType))
+            if (bearerToken.isNotBlank()) {
+                reqBuilder.header("Authorization", "Bearer ${bearerToken.trim()}")
+            }
+            handshakeClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) error("HTTP ${resp.code}: ${raw.take(180)}")
+                val obj = json.parseToJsonElement(raw).jsonObject
+                obj["diff"]?.jsonPrimitive?.content.orEmpty()
+            }
         }
     }
 

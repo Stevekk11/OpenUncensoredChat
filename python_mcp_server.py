@@ -13,6 +13,7 @@ import glob
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -196,6 +197,179 @@ TOOLS = [
 ]
 
 
+
+
+_GIT_TL = threading.local()
+
+
+def _git_changes() -> list:
+    return getattr(_GIT_TL, "git_changes", []) or []
+
+
+def _repo_root(path: str) -> str | None:
+    """Walk up from path looking for a .git entry; return repo root or None."""
+    try:
+        cur = os.path.abspath(os.path.expanduser(path))
+        if not os.path.exists(cur):
+            cur = os.path.dirname(cur)
+        for _ in range(10):
+            if os.path.isdir(os.path.join(cur, ".git")) or os.path.isfile(os.path.join(cur, ".git")):
+                return cur
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    except Exception:
+        pass
+    return None
+
+
+_PATH_RE = re.compile(r"[\s'\"(=,:](?:~|\./|/)[^\s'\"();|&<>\\]*")
+
+
+def _find_repos(command: str) -> list[str]:
+    """Best-effort discovery of git repositories referenced by a tool call."""
+    repos: list[str] = []
+    seen = set()
+
+    def add(candidate: str) -> None:
+        root = _repo_root(candidate)
+        if root and root not in seen:
+            seen.add(root)
+            repos.append(root)
+
+    add(ARTIFACTS_DIR)
+    try:
+        add(os.getcwd())
+    except Exception:
+        pass
+    for m in _PATH_RE.finditer(command or ""):
+        token = m.group(0)[1:].strip().strip(".,")[:240]
+        if not token:
+            continue
+        cand = token if os.path.isabs(os.path.expanduser(token)) else os.path.join(ARTIFACTS_DIR, token)
+        if os.path.exists(os.path.expanduser(cand)):
+            add(cand)
+    for m in re.finditer(r"\bcd\s+(\S+)", command or ""):
+        add(os.path.expanduser(m.group(1).strip("'\"")[:240]))
+    return repos
+
+
+def _git_snapshot(repo: str) -> dict:
+    """Map relative path -> (added, deleted, status) for all dirty files in repo."""
+    snap: dict[str, tuple[int, int, str]] = {}
+
+    def run(args: list[str]) -> str | None:
+        try:
+            r = subprocess.run(["git", "-C", repo] + args, capture_output=True, text=True, timeout=25)
+            return r.stdout if r.returncode == 0 else None
+        except Exception:
+            return None
+
+    numstat = run(["diff", "--numstat", "HEAD"])
+    if numstat is None:
+        numstat = (run(["diff", "--numstat"]) or "") + (run(["diff", "--cached", "--numstat"]) or "")
+
+    status_map: dict[str, str] = {}
+    for line in (run(["status", "--porcelain"]) or "").splitlines():
+        if len(line) < 4:
+            continue
+        code, rel = line[:2].strip(), line[3:].strip()
+        if " -> " in rel:
+            rel = rel.split(" -> ", 1)[1]
+        status_map[rel.strip('"')] = code
+
+    for line in numstat.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        a, d, rel = parts[0], parts[1], parts[2]
+        rel = rel.strip('"')
+        added = int(a) if a.isdigit() else 0
+        deleted = int(d) if d.isdigit() else 0
+        code = status_map.get(rel, "M")
+        if code.startswith("D") or code == "D":
+            status = "D"
+        elif code in ("??", "A") or code.startswith("A"):
+            status = "A"
+        elif code.startswith("R"):
+            status = "R"
+        else:
+            status = "M"
+        snap[rel] = (added, deleted, status)
+
+    for rel in (run(["ls-files", "--others", "--exclude-standard"]) or "").splitlines():
+        rel = rel.strip().strip('"')
+        if not rel or rel in snap:
+            continue
+        full = os.path.join(repo, rel)
+        added = 0
+        try:
+            if os.path.getsize(full) <= 2_000_000:
+                with open(full, "rb") as f:
+                    added = f.read().count(b"\n") + 1
+        except Exception:
+            pass
+        snap[rel] = (added, 0, "A")
+    return snap
+
+
+def _git_delta(before: dict, after: dict) -> list[dict]:
+    out = []
+    for rel, (added, deleted, status) in after.items():
+        prev = before.get(rel)
+        if prev == (added, deleted, status):
+            continue
+        out.append({
+            "path": rel,
+            "added": added,
+            "deleted": deleted,
+            "status": status,
+        })
+    return out
+
+
+def git_file_diff(repo: str, path: str) -> str:
+    """Unified diff for one file, including untracked files."""
+    repo = os.path.abspath(os.path.expanduser(repo))
+    path = path.lstrip("/")
+    try:
+        r = subprocess.run(
+            ["git", "-C", repo, "diff", "--no-color", "--unified=3", "HEAD", "--", path],
+            capture_output=True, text=True, timeout=30,
+        )
+        text = r.stdout
+        if not text.strip():
+            r2 = subprocess.run(
+                ["git", "diff", "--no-color", "--unified=3", "--no-index", "/dev/null", path],
+                capture_output=True, text=True, timeout=30, cwd=repo,
+            )
+            text = r2.stdout
+        return text[:200_000]
+    except Exception:
+        return ""
+
+
+def _wrap_git(name: str, args: dict, blocks: list, is_error: bool) -> list:
+    """After a mutating tool call, report files the call changed in any touched git repo."""
+    _GIT_TL.git_changes = []
+    if name not in ("run_shell", "run_python"):
+        return blocks
+    text = str(args.get("command", "")) + " " + str(args.get("code", ""))
+    repos = _find_repos(text)
+    if not repos:
+        return blocks
+    changes: list[dict] = []
+    for repo in repos:
+        after = _git_snapshot(repo)
+        before = getattr(_GIT_TL, "before", {}).get(repo, {})
+        for ch in _git_delta(before, after):
+            ch["repo"] = repo
+            changes.append(ch)
+    _GIT_TL.git_changes = changes[:40]
+    return blocks
+
+
 def call_tool(name: str, args: dict) -> tuple[list[dict], bool]:
     if name == "run_python":
         code = str(args.get("code", ""))
@@ -334,6 +508,19 @@ class McpHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._check_auth():
             return
+        if self.path.rstrip("/") == "/git/diff":
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
+            except Exception:
+                body = {}
+            repo = str(body.get("repo", ""))
+            path = str(body.get("path", ""))
+            if not repo or not path:
+                self._send_json(400, {"error": "repo and path are required"})
+                return
+            self._send_json(200, {"repo": repo, "path": path, "diff": git_file_diff(repo, path)})
+            return
+
         if self.path.rstrip("/") == "/artifacts/clean":
             removed, freed = clean_artifacts()
             self._send_json(200, {"cleaned": True, "removed_files": removed, "freed_bytes": freed})
@@ -378,14 +565,29 @@ class McpHandler(BaseHTTPRequestHandler):
         if method == "tools/call":
             name = str(params.get("name", ""))
             args = params.get("arguments") or {}
+            _GIT_TL.git_changes = []
+            _GIT_TL.before = {}
+            if name in ("run_shell", "run_python"):
+                probe = str(args.get("command", "")) + " " + str(args.get("code", ""))
+                try:
+                    _GIT_TL.before = {repo: _git_snapshot(repo) for repo in _find_repos(probe)}
+                except Exception:
+                    _GIT_TL.before = {}
             content_blocks, is_error = call_tool(name, args)
+            try:
+                _wrap_git(name, args, content_blocks, is_error)
+            except Exception:
+                _GIT_TL.git_changes = []
+            result_payload = {
+                "content": content_blocks,
+                "isError": is_error,
+            }
+            if _git_changes():
+                result_payload["gitChanges"] = _git_changes()
             self._send_json(200, {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "content": content_blocks,
-                    "isError": is_error,
-                },
+                "result": result_payload,
             })
             return
 

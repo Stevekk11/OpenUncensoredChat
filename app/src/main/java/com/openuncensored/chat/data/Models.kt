@@ -23,12 +23,25 @@ data class AttachedItem(
 )
 
 @Serializable
+data class GitFileChange(
+    val repo: String = "",
+    val path: String = "",
+    val added: Int = 0,
+    val deleted: Int = 0,
+    val status: String = "M", // M = modified, A = added/untracked, D = deleted, R = renamed
+) {
+    val displayName: String get() = path.substringAfterLast('/')
+    val summary: String get() = "$displayName +$added -$deleted"
+}
+
+@Serializable
 data class ToolEvent(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
     val arguments: String,
     val result: String = "",
     val imagesBase64: List<String> = emptyList(),
+    val gitChanges: List<GitFileChange> = emptyList(),
     val isRunning: Boolean = true,
     val isError: Boolean = false,
 )
