@@ -329,8 +329,46 @@ def _git_delta(before: dict, after: dict) -> list[dict]:
     return out
 
 
-def git_file_diff(repo: str, path: str) -> str:
-    """Unified diff for one file, including untracked files only (not already-committed files)."""
+def _git_head(repo: str) -> str:
+    try:
+        r = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=10,
+        )
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _git_commit_range_changes(repo: str, before_head: str, after_head: str) -> list[dict]:
+    if not before_head or not after_head or before_head == after_head:
+        return []
+    out: list[dict] = []
+    try:
+        r = subprocess.run(
+            ["git", "-C", repo, "diff", "--numstat", before_head, after_head],
+            capture_output=True, text=True, timeout=20,
+        )
+        if r.returncode != 0:
+            return []
+        for line in r.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            a, d, rel = parts[0], parts[1], parts[2].strip('"')
+            out.append({
+                "path": rel,
+                "added": int(a) if a.isdigit() else 0,
+                "deleted": int(d) if d.isdigit() else 0,
+                "status": "M",
+            })
+    except Exception:
+        pass
+    return out
+
+
+def git_file_diff(repo: str, path: str, before_head: str = "", after_head: str = "") -> str:
+    """Unified diff for one file across working tree, commit range, untracked file, or latest commit."""
     repo = os.path.abspath(os.path.expanduser(repo))
     rel = path.lstrip("/").replace("\\", "/")
     full = os.path.abspath(os.path.join(repo, rel))
@@ -342,6 +380,12 @@ def git_file_diff(repo: str, path: str) -> str:
             capture_output=True, text=True, timeout=30,
         )
         text = r.stdout
+        if not text.strip() and before_head and after_head and before_head != after_head:
+            r_rng = subprocess.run(
+                ["git", "-C", repo, "diff", "--no-color", "--unified=3", before_head, after_head, "--", rel],
+                capture_output=True, text=True, timeout=30,
+            )
+            text = r_rng.stdout
         if not text.strip():
             # Only fall back to --no-index if the file is genuinely untracked.
             tracked = subprocess.run(
@@ -355,14 +399,19 @@ def git_file_diff(repo: str, path: str) -> str:
                 )
                 text = r2.stdout
             else:
-                text = ""
+                # Tracked and clean: show the most recent commit that touched this file.
+                r_log = subprocess.run(
+                    ["git", "-C", repo, "log", "-n", "1", "--no-color", "--unified=3", "-p", "--", rel],
+                    capture_output=True, text=True, timeout=30,
+                )
+                text = r_log.stdout
         return text[:200_000]
     except Exception:
         return ""
 
 
 def _wrap_git(name: str, args: dict, blocks: list, is_error: bool) -> list:
-    """After a mutating tool call, report files the call changed in any touched git repo."""
+    """After a mutating tool call, report files changed (and snapshot inline diffs) in any touched git repo."""
     _GIT_TL.git_changes = []
     if name not in ("run_shell", "run_python"):
         return blocks
@@ -370,12 +419,32 @@ def _wrap_git(name: str, args: dict, blocks: list, is_error: bool) -> list:
     repos = _find_repos(text)
     if not repos:
         return blocks
+    before_heads = getattr(_GIT_TL, "before_heads", {})
     changes: list[dict] = []
+    seen: set[tuple[str, str]] = set()
     for repo in repos:
         after = _git_snapshot(repo)
         before = getattr(_GIT_TL, "before", {}).get(repo, {})
-        for ch in _git_delta(before, after):
+        b_head = before_heads.get(repo, "")
+        a_head = _git_head(repo)
+        raw_changes = list(_git_delta(before, after))
+        for committed in _git_commit_range_changes(repo, b_head, a_head):
+            if all(c["path"] != committed["path"] for c in raw_changes):
+                raw_changes.append(committed)
+        for ch in raw_changes:
+            key = (repo, ch["path"])
+            if key in seen:
+                continue
+            seen.add(key)
             ch["repo"] = repo
+            if b_head:
+                ch["beforeHead"] = b_head
+            if a_head:
+                ch["afterHead"] = a_head
+            if len(changes) < 20:
+                diff_text = git_file_diff(repo, ch["path"], b_head, a_head)
+                if diff_text:
+                    ch["diff"] = diff_text[:50_000]
             changes.append(ch)
     _GIT_TL.git_changes = changes[:40]
     return blocks
@@ -526,10 +595,15 @@ class McpHandler(BaseHTTPRequestHandler):
                 body = {}
             repo = str(body.get("repo", ""))
             path = str(body.get("path", ""))
+            before_head = str(body.get("beforeHead", ""))
+            after_head = str(body.get("afterHead", ""))
             if not repo or not path:
                 self._send_json(400, {"error": "repo and path are required"})
                 return
-            self._send_json(200, {"repo": repo, "path": path, "diff": git_file_diff(repo, path)})
+            self._send_json(
+                200,
+                {"repo": repo, "path": path, "diff": git_file_diff(repo, path, before_head, after_head)},
+            )
             return
 
         if self.path.rstrip("/") == "/artifacts/clean":
@@ -578,12 +652,16 @@ class McpHandler(BaseHTTPRequestHandler):
             args = params.get("arguments") or {}
             _GIT_TL.git_changes = []
             _GIT_TL.before = {}
+            _GIT_TL.before_heads = {}
             if name in ("run_shell", "run_python"):
                 probe = str(args.get("command", "")) + " " + str(args.get("code", ""))
                 try:
-                    _GIT_TL.before = {repo: _git_snapshot(repo) for repo in _find_repos(probe)}
+                    found = _find_repos(probe)
+                    _GIT_TL.before = {repo: _git_snapshot(repo) for repo in found}
+                    _GIT_TL.before_heads = {repo: _git_head(repo) for repo in found}
                 except Exception:
                     _GIT_TL.before = {}
+                    _GIT_TL.before_heads = {}
             content_blocks, is_error = call_tool(name, args)
             try:
                 _wrap_git(name, args, content_blocks, is_error)
