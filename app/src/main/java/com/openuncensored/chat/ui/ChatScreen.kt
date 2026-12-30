@@ -526,7 +526,7 @@ fun ChatScreen(viewModel: ChatViewModel) {
                                     AssistantMessageBlock(
                                         msg = msg,
                                         isStreamingThis = isActivelyStreamingThis,
-                                        onAbort = { viewModel.stopStreaming() },
+                                        onAbort = { viewModel.abortCurrentToolCall() },
                                         onRetry = { viewModel.retryAssistantMessage(msg.id) },
                                         onFeedback = { isLike ->
                                             feedbackNote = ""
@@ -580,6 +580,40 @@ fun ChatScreen(viewModel: ChatViewModel) {
                                     fontWeight = FontWeight.SemiBold,
                                     color = ringColor,
                                 )
+                            }
+                        }
+
+                        // Floating "Answer now" pill at bottom-middle while streaming
+                        AnimatedVisibility(
+                            visible = state.isStreaming,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 12.dp),
+                        ) {
+                            Surface(
+                                onClick = { viewModel.answerNow() },
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                shadowElevation = 4.dp,
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    )
+                                    Spacer(Modifier.width(7.dp))
+                                    Text(
+                                        text = "Answer now",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    )
+                                }
                             }
                         }
                     }

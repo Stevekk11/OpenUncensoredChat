@@ -56,6 +56,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val state: StateFlow<ChatUiState> = _state.asStateFlow()
 
     private var activeJob: Job? = null
+    @Volatile
+    private var answerNowRequested: Boolean = false
+    @Volatile
+    private var toolAbortRequested: Boolean = false
 
     init {
         ensureNotificationChannel()
@@ -206,7 +210,29 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(pendingAttachments = it.pendingAttachments.filterNot { att -> att.id == id }) }
     }
 
+    fun abortCurrentToolCall() {
+        // Cancel only the active MCP tool call so the assistant continues answering.
+        toolAbortRequested = true
+        val s = _state.value.settings
+        if (s.mcpEnabled) {
+            McpClient.cancelActiveCalls(s.mcpServerUrl, s.mcpBearerToken)
+        }
+    }
+
+    fun answerNow() {
+        if (!_state.value.isStreaming) return
+        answerNowRequested = true
+        val s = _state.value.settings
+        if (s.mcpEnabled) {
+            McpClient.cancelActiveCalls(s.mcpServerUrl, s.mcpBearerToken)
+        }
+        OpenUncensoredClient.cancelActiveStream()
+    }
+
     fun stopStreaming() {
+        answerNowRequested = false
+        toolAbortRequested = false
+        OpenUncensoredClient.cancelActiveStream()
         activeJob?.cancel()
         activeJob = null
         val s = _state.value.settings
@@ -376,6 +402,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         val historyForApi = updatedSession.messages.dropLast(1)
         val mcpToolsSnapshot = _state.value.mcpTools
+        answerNowRequested = false
+        toolAbortRequested = false
 
         activeJob = viewModelScope.launch {
             try {
@@ -383,6 +411,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     settings = currentSettings,
                     history = historyForApi,
                     mcpTools = mcpToolsSnapshot,
+                    shouldAnswerNow = { answerNowRequested },
+                    consumeToolAbort = {
+                        val was = toolAbortRequested
+                        toolAbortRequested = false
+                        was
+                    },
                     callbacks = OpenUncensoredClient.StreamCallbacks(
                         onTextDelta = { delta ->
                             mutateAssistant(assistantId) { msg ->

@@ -117,10 +117,19 @@ object OpenUncensoredClient {
         }.getOrNull()
     }
 
+    @Volatile
+    private var activeStreamCall: okhttp3.Call? = null
+
+    fun cancelActiveStream() {
+        runCatching { activeStreamCall?.cancel() }
+    }
+
     suspend fun streamChatWithTools(
         settings: AppSettings,
         history: List<ChatMessage>,
         mcpTools: List<McpToolDef>,
+        shouldAnswerNow: () -> Boolean = { false },
+        consumeToolAbort: () -> Boolean = { false },
         callbacks: StreamCallbacks,
     ) = withContext(Dispatchers.IO) {
         val cleanBase = settings.baseUrl.trimEnd('/')
@@ -226,14 +235,25 @@ object OpenUncensoredClient {
             }
         }
 
-        val maxToolRounds = 16
-        for (round in 0..maxToolRounds) {
+        val maxToolRounds = settings.maxToolRounds.coerceIn(5, 100)
+        var didAnswerNow = false
+        var round = 0
+        while (round <= maxToolRounds) {
             currentCoroutineContext().ensureActive()
-            val isFinalWrapUp = round == maxToolRounds
+            val forceAnswerNow = shouldAnswerNow()
+            val isFinalWrapUp = (round == maxToolRounds) || forceAnswerNow
+            if (forceAnswerNow) didAnswerNow = true
             if (isFinalWrapUp) {
                 wireMessages += buildJsonObject {
                     put("role", "system")
-                    put("content", "You have reached the tool-call step limit for this turn. Do not request any more tools. Provide a clear, concise final answer summarizing what you accomplished and any remaining steps.")
+                    put(
+                        "content",
+                        if (forceAnswerNow) {
+                            "Skip any further thinking and do not call any more tools. Answer the user directly and clearly right now using everything gathered so far."
+                        } else {
+                            "You have reached the tool-call step limit ($maxToolRounds) for this turn. Do not request any more tools. Provide a clear, concise final answer summarizing what you accomplished and any remaining steps."
+                        },
+                    )
                 }
             }
             val payload = buildJsonObject {
@@ -244,14 +264,11 @@ object OpenUncensoredClient {
                     put("tools", toolsSchema)
                     put("tool_choice", "auto")
                 }
-                when (settings.reasoningEffort) {
-                    ReasoningEffort.OFF -> {
-                        put("thinking", buildJsonObject { put("type", "disabled") })
-                    }
-                    else -> {
-                        put("thinking", buildJsonObject { put("type", "enabled") })
-                        put("reasoning_effort", settings.reasoningEffort.apiValue)
-                    }
+                if (forceAnswerNow || settings.reasoningEffort == ReasoningEffort.OFF) {
+                    put("thinking", buildJsonObject { put("type", "disabled") })
+                } else {
+                    put("thinking", buildJsonObject { put("type", "enabled") })
+                    put("reasoning_effort", settings.reasoningEffort.apiValue)
                 }
             }
 
@@ -265,59 +282,82 @@ object OpenUncensoredClient {
             val assistantText = StringBuilder()
             val pendingTools = linkedMapOf<Int, PendingToolCall>()
 
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    val errBody = resp.body?.string().orEmpty().take(500)
-                    throw IllegalStateException("API error (HTTP ${resp.code}): $errBody")
-                }
-                val stream = resp.body?.byteStream()
-                    ?: throw IllegalStateException("Empty response stream")
-                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val line = reader.readLine() ?: break
-                        if (!line.startsWith("data:")) continue
-                        val data = line.removePrefix("data:").trim()
-                        if (data.isEmpty() || data == "[DONE]") break
-                        val root = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
-                        val choice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject ?: continue
-                        val delta = choice["delta"]?.jsonObject ?: continue
+            val call = client.newCall(req)
+            activeStreamCall = call
+            try {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val errBody = resp.body?.string().orEmpty().take(500)
+                        throw IllegalStateException("API error (HTTP ${resp.code}): $errBody")
+                    }
+                    val stream = resp.body?.byteStream()
+                        ?: throw IllegalStateException("Empty response stream")
+                    BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            if (!didAnswerNow && shouldAnswerNow()) {
+                                break
+                            }
+                            val line = reader.readLine() ?: break
+                            if (!line.startsWith("data:")) continue
+                            val data = line.removePrefix("data:").trim()
+                            if (data.isEmpty() || data == "[DONE]") break
+                            val root = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
+                            val choice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject ?: continue
+                            val delta = choice["delta"]?.jsonObject ?: continue
 
-                        val reasoning = delta["reasoning_content"]?.jsonPrimitive?.content
-                            ?: delta["reasoning"]?.jsonPrimitive?.content
-                        if (!reasoning.isNullOrEmpty()) {
-                            callbacks.onReasoningDelta(reasoning)
-                        }
+                            val reasoning = delta["reasoning_content"]?.jsonPrimitive?.content
+                                ?: delta["reasoning"]?.jsonPrimitive?.content
+                            if (!reasoning.isNullOrEmpty() && !forceAnswerNow) {
+                                callbacks.onReasoningDelta(reasoning)
+                            }
 
-                        val content = delta["content"]?.jsonPrimitive?.content
-                        if (!content.isNullOrEmpty()) {
-                            assistantText.append(content)
-                            callbacks.onTextDelta(content)
-                        }
+                            val content = delta["content"]?.jsonPrimitive?.content
+                            if (!content.isNullOrEmpty()) {
+                                assistantText.append(content)
+                                callbacks.onTextDelta(content)
+                            }
 
-                        val toolCalls = delta["tool_calls"]?.jsonArray
-                        if (toolCalls != null) {
-                            for (tcElem in toolCalls) {
-                                val tc = runCatching { tcElem.jsonObject }.getOrNull() ?: continue
-                                val idx = tc["index"]?.jsonPrimitive?.intOrNull ?: 0
-                                val entry = pendingTools.getOrPut(idx) { PendingToolCall() }
-                                tc["id"]?.jsonPrimitive?.content?.takeIf { it.isNotEmpty() }?.let { entry.id = it }
-                                val fn = tc["function"]?.jsonObject
-                                fn?.get("name")?.jsonPrimitive?.content?.takeIf { it.isNotEmpty() }?.let { entry.name = it }
-                                fn?.get("arguments")?.jsonPrimitive?.content?.let { entry.args.append(it) }
+                            val toolCalls = delta["tool_calls"]?.jsonArray
+                            if (toolCalls != null && !isFinalWrapUp) {
+                                for (tcElem in toolCalls) {
+                                    val tc = runCatching { tcElem.jsonObject }.getOrNull() ?: continue
+                                    val idx = tc["index"]?.jsonPrimitive?.intOrNull ?: 0
+                                    val entry = pendingTools.getOrPut(idx) { PendingToolCall() }
+                                    tc["id"]?.jsonPrimitive?.content?.takeIf { it.isNotEmpty() }?.let { entry.id = it }
+                                    val fn = tc["function"]?.jsonObject
+                                    fn?.get("name")?.jsonPrimitive?.content?.takeIf { it.isNotEmpty() }?.let { entry.name = it }
+                                    fn?.get("arguments")?.jsonPrimitive?.content?.let { entry.args.append(it) }
+                                }
                             }
                         }
                     }
                 }
+            } catch (e: java.io.IOException) {
+                if (!didAnswerNow && shouldAnswerNow()) {
+                    // User pressed "Answer now" while streaming/thinking; immediately jump to wrap-up turn.
+                    round = maxToolRounds
+                    continue
+                }
+                throw e
+            } finally {
+                if (activeStreamCall === call) {
+                    activeStreamCall = null
+                }
+            }
+
+            if (!didAnswerNow && shouldAnswerNow()) {
+                round = maxToolRounds
+                continue
             }
 
             if (pendingTools.isEmpty() || isFinalWrapUp) {
                 return@withContext
             }
 
-            val completedCalls = pendingTools.values.mapIndexed { idx, call ->
-                val callId = call.id.ifBlank { "call_${round}_$idx" }
-                Triple(callId, call.name, call.args.toString())
+            val completedCalls = pendingTools.values.mapIndexed { idx, callItem ->
+                val callId = callItem.id.ifBlank { "call_${round}_$idx" }
+                Triple(callId, callItem.name, callItem.args.toString())
             }
 
             wireMessages += buildJsonObject {
@@ -339,15 +379,40 @@ object OpenUncensoredClient {
 
             for ((callId, name, args) in completedCalls) {
                 currentCoroutineContext().ensureActive()
+                if (!didAnswerNow && shouldAnswerNow()) {
+                    callbacks.onToolStart(callId, name, args)
+                    callbacks.onToolFinish(callId, "Skipped (Answer now)", emptyList(), true)
+                    wireMessages += buildJsonObject {
+                        put("role", "tool")
+                        put("tool_call_id", callId)
+                        put("content", "[Skipped because user requested an immediate answer.]")
+                    }
+                    continue
+                }
                 callbacks.onToolStart(callId, name, args)
-                val res = executeTool(name, args, settings)
-                callbacks.onToolFinish(callId, res.text, res.imagesBase64, res.isError)
+                val rawRes = executeTool(name, args, settings)
+                val wasToolAborted = consumeToolAbort()
+                val res = if (wasToolAborted) {
+                    McpClient.CallResult(
+                        text = "[Tool call was aborted by the user. Do NOT retry this same command; continue answering using what you already have or choose a different approach.]",
+                        isError = true,
+                    )
+                } else {
+                    rawRes
+                }
+                callbacks.onToolFinish(
+                    callId,
+                    if (wasToolAborted) "Aborted by user" else res.text,
+                    res.imagesBase64,
+                    res.isError,
+                )
                 wireMessages += buildJsonObject {
                     put("role", "tool")
                     put("tool_call_id", callId)
                     put("content", res.text)
                 }
             }
+            round++
         }
     }
 
