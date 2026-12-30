@@ -330,21 +330,32 @@ def _git_delta(before: dict, after: dict) -> list[dict]:
 
 
 def git_file_diff(repo: str, path: str) -> str:
-    """Unified diff for one file, including untracked files."""
+    """Unified diff for one file, including untracked files only (not already-committed files)."""
     repo = os.path.abspath(os.path.expanduser(repo))
-    path = path.lstrip("/")
+    rel = path.lstrip("/").replace("\\", "/")
+    full = os.path.abspath(os.path.join(repo, rel))
+    if full != repo and not full.startswith(repo + os.sep):
+        return ""
     try:
         r = subprocess.run(
-            ["git", "-C", repo, "diff", "--no-color", "--unified=3", "HEAD", "--", path],
+            ["git", "-C", repo, "diff", "--no-color", "--unified=3", "HEAD", "--", rel],
             capture_output=True, text=True, timeout=30,
         )
         text = r.stdout
         if not text.strip():
-            r2 = subprocess.run(
-                ["git", "diff", "--no-color", "--unified=3", "--no-index", "/dev/null", path],
-                capture_output=True, text=True, timeout=30, cwd=repo,
+            # Only fall back to --no-index if the file is genuinely untracked.
+            tracked = subprocess.run(
+                ["git", "-C", repo, "ls-files", "--error-unmatch", "--", rel],
+                capture_output=True, text=True, timeout=15,
             )
-            text = r2.stdout
+            if tracked.returncode != 0 and os.path.isfile(full):
+                r2 = subprocess.run(
+                    ["git", "diff", "--no-color", "--unified=3", "--no-index", "/dev/null", rel],
+                    capture_output=True, text=True, timeout=30, cwd=repo,
+                )
+                text = r2.stdout
+            else:
+                text = ""
         return text[:200_000]
     except Exception:
         return ""

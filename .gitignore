@@ -18,3 +18,7 @@ Thumbs.db
 *.keystore
 *.p12
 .env
+
+# Python bytecode
+__pycache__/
+*.pyc
