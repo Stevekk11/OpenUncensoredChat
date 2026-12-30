@@ -57,12 +57,18 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
@@ -162,6 +168,16 @@ fun ChatScreen(viewModel: ChatViewModel) {
     var showContextDialog by remember { mutableStateOf(false) }
     var feedbackTarget by remember { mutableStateOf<Pair<String, Boolean>?>(null) } // (msgId, isLike)
     var feedbackNote by remember { mutableStateOf("") }
+    var editTargetMsg by remember { mutableStateOf<ChatMessage?>(null) }
+    var editDraftText by remember { mutableStateOf("") }
+
+    LaunchedEffect(state.pendingComposerText) {
+        val pending = state.pendingComposerText
+        if (pending != null) {
+            composerText = pending
+            viewModel.consumePendingComposerText()
+        }
+    }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -520,7 +536,14 @@ fun ChatScreen(viewModel: ChatViewModel) {
                                 contentType = { it.role },
                             ) { msg ->
                                 if (msg.role == "user") {
-                                    UserMessageBubble(msg)
+                                    UserMessageBubble(
+                                        msg = msg,
+                                        canEdit = !state.isStreaming,
+                                        onEdit = {
+                                            editDraftText = msg.content
+                                            editTargetMsg = msg
+                                        },
+                                    )
                                 } else {
                                     val isActivelyStreamingThis = state.isStreaming && msg.id == state.activeSession.messages.lastOrNull()?.id
                                     AssistantMessageBlock(
@@ -712,6 +735,279 @@ fun ChatScreen(viewModel: ChatViewModel) {
                 TextButton(onClick = { feedbackTarget = null }) { Text("Cancel") }
             },
         )
+    }
+
+    editTargetMsg?.let { target ->
+        AlertDialog(
+            onDismissRequest = { editTargetMsg = null },
+            title = { Text("Edit & resend") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Resending will replace this message and everything after it.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = editDraftText,
+                        onValueChange = { editDraftText = it },
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = editDraftText.isNotBlank() || target.attachments.isNotEmpty(),
+                    onClick = {
+                        val updatedText = editDraftText
+                        val id = target.id
+                        editTargetMsg = null
+                        editDraftText = ""
+                        viewModel.editAndResendUserMessage(id, updatedText)
+                    },
+                ) {
+                    Text("Resend")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editTargetMsg = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (state.showRewindSheet) {
+        val userTurns = remember(state.activeSession.messages) {
+            state.activeSession.messages.mapIndexedNotNull { idx, m ->
+                if (m.role == "user") idx to m else null
+            }.reversed()
+        }
+        ModalBottomSheet(onDismissRequest = { viewModel.dismissRewindSheet() }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Rounded.History, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Text("Rewind conversation", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                }
+                Text(
+                    "Select a prompt to rewind back to. Its text will be restored into the composer so you can edit and resend.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(userTurns, key = { it.second.id }) { (msgIndex, userMsg) ->
+                        val removedCount = state.activeSession.messages.size - msgIndex
+                        Surface(
+                            onClick = { viewModel.rewindToUserMessage(userMsg.id, restoreToComposer = true) },
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                                Text(
+                                    text = userMsg.content.ifBlank { "[Attachment]" },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = "Removes $removedCount message${if (removedCount == 1) "" else "s"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+
+    state.pwdSheet?.let { pwd ->
+        val listing = pwd.listing
+        ModalBottomSheet(onDismissRequest = { viewModel.dismissPwdSheet() }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text("Working directory", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    }
+                    IconButton(
+                        enabled = !pwd.isLoading,
+                        onClick = { viewModel.openPwd(pwd.currentPath) },
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh directory")
+                    }
+                }
+
+                val shownPath = listing?.path ?: pwd.currentPath ?: "(connecting…)"
+                val canGoUp = listing != null && listing.path.length > 1 && listing.path.contains('/')
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (canGoUp) {
+                        Surface(
+                            onClick = {
+                                val parent = listing!!.path.trimEnd('/').substringBeforeLast('/').ifBlank { "/" }
+                                viewModel.openPwd(parent)
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Rounded.ArrowUpward, contentDescription = "Parent folder", modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("..", style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Monospace)
+                            }
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            text = shownPath,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                        )
+                    }
+                }
+
+                if (pwd.isLoading && listing == null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Text("Reading directory from Termux…", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+
+                pwd.error?.let { err ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
+
+                if (listing != null) {
+                    val dirCount = listing.entries.count { it.isDir }
+                    val fileCount = listing.entries.size - dirCount
+                    Text(
+                        text = "$dirCount folder${if (dirCount == 1) "" else "s"}, $fileCount file${if (fileCount == 1) "" else "s"}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    if (listing.entries.isEmpty()) {
+                        Text(
+                            "Directory is empty.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 16.dp),
+                        )
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            items(listing.entries, key = { "${it.isDir}:${it.name}" }) { entry ->
+                                val nextPath = if (listing.path.endsWith("/")) {
+                                    "${listing.path}${entry.name}"
+                                } else {
+                                    "${listing.path}/${entry.name}"
+                                }
+                                Surface(
+                                    onClick = {
+                                        if (entry.isDir) viewModel.openPwd(nextPath)
+                                    },
+                                    enabled = entry.isDir,
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = if (entry.isDir) 0.7f else 0.35f),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(
+                                            if (entry.isDir) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                            tint = if (entry.isDir) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Spacer(Modifier.width(10.dp))
+                                        Text(
+                                            text = entry.name,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            fontWeight = if (entry.isDir) FontWeight.Medium else FontWeight.Normal,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        if (!entry.isDir) {
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                text = formatByteSize(entry.sizeBytes),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                fontFamily = FontFamily.Monospace,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
     }
 
     if (showSettings) {
@@ -955,7 +1251,11 @@ private fun saveBase64ImageToGallery(context: Context, base64: String) {
 }
 
 @Composable
-private fun UserMessageBubble(msg: ChatMessage) {
+private fun UserMessageBubble(
+    msg: ChatMessage,
+    canEdit: Boolean = true,
+    onEdit: () -> Unit = {},
+) {
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.End,
@@ -983,19 +1283,40 @@ private fun UserMessageBubble(msg: ChatMessage) {
                 }
             }
         }
-        if (msg.content.isNotBlank()) {
-            Surface(
-                color = MaterialTheme.colorScheme.primaryContainer,
-                shape = RoundedCornerShape(22.dp, 22.dp, 6.dp, 22.dp),
-                modifier = Modifier.widthIn(max = 310.dp),
+        if (msg.content.isNotBlank() || canEdit) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End,
             ) {
-                SelectionContainer {
-                    Text(
-                        text = msg.content,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                    )
+                if (canEdit) {
+                    IconButton(
+                        onClick = onEdit,
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.Edit,
+                            contentDescription = "Edit and resend",
+                            modifier = Modifier.size(15.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                        )
+                    }
+                    Spacer(Modifier.width(2.dp))
+                }
+                if (msg.content.isNotBlank()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(22.dp, 22.dp, 6.dp, 22.dp),
+                        modifier = Modifier.widthIn(max = 300.dp),
+                    ) {
+                        SelectionContainer {
+                            Text(
+                                text = msg.content,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1095,6 +1416,60 @@ private fun AssistantMessageBlock(
             }
         }
 
+        // Clickable web search source chips
+        val webSources = remember(msg.toolEvents) { extractWebSources(msg.toolEvents) }
+        if (webSources.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                webSources.forEach { src ->
+                    Surface(
+                        onClick = {
+                            runCatching {
+                                val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(src.url))
+                                context.startActivity(viewIntent)
+                            }.onFailure {
+                                Toast.makeText(context, "Could not open link", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Rounded.Language,
+                                contentDescription = null,
+                                modifier = Modifier.size(13.dp),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = src.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 170.dp),
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Icon(
+                                Icons.Rounded.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(11.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Action row under completed assistant response: Copy, Retry, Share, Like, Dislike
         if (!isStreamingThis && msg.content.isNotBlank()) {
             Spacer(Modifier.height(4.dp))
@@ -1177,11 +1552,19 @@ private fun AssistantMessageBlock(
 private fun ToolEventsSummaryChip(events: List<ToolEvent>, onAbort: () -> Unit) {
     var showSheet by remember { mutableStateOf(false) }
     val running = events.firstOrNull { it.isRunning }
-    val hasError = events.any { it.isError }
+    val failedCount = events.count { it.isError }
     val label = when {
-        running != null -> "Running ${running.name}… (${events.count { !it.isRunning }}/${events.size})"
-        events.size == 1 -> "Used ${events.first().name}"
-        else -> "Used ${events.size} tools"
+        running != null -> {
+            val doneCount = events.count { !it.isRunning }
+            val failSuffix = if (failedCount > 0) ", $failedCount failed" else ""
+            "Running ${running.name}… ($doneCount/${events.size}$failSuffix)"
+        }
+        events.size == 1 -> {
+            val name = events.first().name
+            if (failedCount > 0) "Called $name, 1 failed" else "Used $name"
+        }
+        failedCount > 0 -> "Called ${events.size} tools, $failedCount failed"
+        else -> "Called ${events.size} tools"
     }
 
     Row(
@@ -1191,7 +1574,7 @@ private fun ToolEventsSummaryChip(events: List<ToolEvent>, onAbort: () -> Unit) 
         Surface(
             onClick = { showSheet = true },
             shape = RoundedCornerShape(16.dp),
-            color = if (hasError) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
@@ -1454,6 +1837,14 @@ private fun ComposerBar(
                         onClick = { onTextChange("/compact") },
                         label = { Text("/compact — summarize chat") },
                     )
+                    AssistChip(
+                        onClick = { onTextChange("/rewind") },
+                        label = { Text("/rewind — jump back") },
+                    )
+                    AssistChip(
+                        onClick = { onTextChange("/pwd") },
+                        label = { Text("/pwd — browse folder") },
+                    )
                 }
             }
 
@@ -1544,6 +1935,53 @@ private fun ComposerBar(
             }
         }
     }
+}
+
+private fun formatByteSize(bytes: Long): String {
+    return when {
+        bytes < 1024L -> "$bytes B"
+        bytes < 1024L * 1024L -> "${"%.1f".format(bytes / 1024.0)} KB"
+        bytes < 1024L * 1024L * 1024L -> "${"%.1f".format(bytes / (1024.0 * 1024.0))} MB"
+        else -> "${"%.2f".format(bytes / (1024.0 * 1024.0 * 1024.0))} GB"
+    }
+}
+
+private data class WebSource(
+    val title: String,
+    val url: String,
+    val label: String,
+)
+
+private val ddgResultRegex = Regex("""(?m)^\d+\.\s+(.+)\r?\n\s+URL:\s+(https?://\S+)""")
+private val fetchUrlArgRegex = Regex(""""url"\s*:\s*"(https?://[^"]+)"""")
+
+private fun hostLabel(url: String): String {
+    return runCatching {
+        val h = Uri.parse(url).host.orEmpty().removePrefix("www.")
+        h.ifBlank { url.take(28) }
+    }.getOrDefault(url.take(28))
+}
+
+private fun extractWebSources(events: List<ToolEvent>): List<WebSource> {
+    val seen = LinkedHashSet<String>()
+    val out = mutableListOf<WebSource>()
+    for (ev in events) {
+        if (ev.name == "duckduckgo_search" && ev.result.isNotBlank()) {
+            ddgResultRegex.findAll(ev.result).forEach { m ->
+                val title = m.groupValues[1].trim()
+                val url = m.groupValues[2].trim()
+                if (seen.add(url)) {
+                    out += WebSource(title = title, url = url, label = hostLabel(url))
+                }
+            }
+        } else if (ev.name == "web_fetch" && ev.arguments.isNotBlank()) {
+            val url = fetchUrlArgRegex.find(ev.arguments)?.groupValues?.get(1)?.trim()
+            if (!url.isNullOrBlank() && seen.add(url)) {
+                out += WebSource(title = url, url = url, label = hostLabel(url))
+            }
+        }
+    }
+    return out.take(12)
 }
 
 private suspend fun readImageAttachment(context: Context, uri: Uri): AttachedItem? = withContext(Dispatchers.IO) {
