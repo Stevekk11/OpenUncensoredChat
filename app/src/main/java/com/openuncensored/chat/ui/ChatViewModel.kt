@@ -36,6 +36,13 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.UUID
 
+data class PwdSheetState(
+    val isLoading: Boolean = false,
+    val currentPath: String? = null,
+    val listing: McpClient.PwdListing? = null,
+    val error: String? = null,
+)
+
 data class ChatUiState(
     val settings: AppSettings = AppSettings(),
     val history: List<ChatSession> = emptyList(),
@@ -48,6 +55,9 @@ data class ChatUiState(
     val pendingAttachments: List<AttachedItem> = emptyList(),
     val isStreaming: Boolean = false,
     val errorBanner: String? = null,
+    val pendingComposerText: String? = null,
+    val showRewindSheet: Boolean = false,
+    val pwdSheet: PwdSheetState? = null,
 )
 
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
@@ -200,6 +210,134 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearError() {
         _state.update { it.copy(errorBanner = null) }
+    }
+
+    fun consumePendingComposerText() {
+        _state.update { it.copy(pendingComposerText = null) }
+    }
+
+    fun dismissRewindSheet() {
+        _state.update { it.copy(showRewindSheet = false) }
+    }
+
+    fun openPwd(targetPath: String? = null) {
+        val s = _state.value.settings
+        if (s.mcpServerUrl.isBlank()) {
+            _state.update {
+                it.copy(
+                    pwdSheet = PwdSheetState(
+                        isLoading = false,
+                        currentPath = targetPath,
+                        error = "No MCP server URL configured. Set it in Settings.",
+                    ),
+                )
+            }
+            return
+        }
+        _state.update { prev ->
+            prev.copy(
+                pwdSheet = PwdSheetState(
+                    isLoading = true,
+                    currentPath = targetPath ?: prev.pwdSheet?.listing?.path,
+                    listing = prev.pwdSheet?.listing,
+                ),
+            )
+        }
+        viewModelScope.launch {
+            val res = McpClient.listWorkingDirectory(s.mcpServerUrl, s.mcpBearerToken, targetPath)
+            _state.update { prev ->
+                if (prev.pwdSheet == null) {
+                    prev
+                } else {
+                    res.fold(
+                        onSuccess = { listing ->
+                            prev.copy(
+                                pwdSheet = PwdSheetState(
+                                    isLoading = false,
+                                    currentPath = listing.path,
+                                    listing = listing,
+                                ),
+                            )
+                        },
+                        onFailure = { err ->
+                            prev.copy(
+                                pwdSheet = PwdSheetState(
+                                    isLoading = false,
+                                    currentPath = targetPath ?: prev.pwdSheet.listing?.path,
+                                    listing = prev.pwdSheet.listing,
+                                    error = err.message ?: "Failed to read working directory.",
+                                ),
+                            )
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissPwdSheet() {
+        _state.update { it.copy(pwdSheet = null) }
+    }
+
+    fun rewindToUserMessage(userMsgId: String, restoreToComposer: Boolean = true) {
+        if (_state.value.isStreaming) return
+        val cur = _state.value.activeSession
+        val idx = cur.messages.indexOfFirst { it.id == userMsgId && it.role == "user" }
+        if (idx < 0) return
+        val rewoundMsg = cur.messages[idx]
+        val removedCount = cur.messages.size - idx
+        val trimmedMsgs = cur.messages.subList(0, idx)
+        val updated = cur.copy(messages = trimmedMsgs, updatedAt = System.currentTimeMillis())
+        _state.update {
+            it.copy(
+                activeSession = updated,
+                errorBanner = null,
+                showRewindSheet = false,
+                pendingComposerText = if (restoreToComposer) rewoundMsg.content else it.pendingComposerText,
+                pendingAttachments = if (restoreToComposer && rewoundMsg.attachments.isNotEmpty()) rewoundMsg.attachments else it.pendingAttachments,
+            )
+        }
+        persistIfNeeded(updated)
+        Toast.makeText(
+            getApplication<Application>(),
+            "Rewound $removedCount message${if (removedCount == 1) "" else "s"}",
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    fun rewindTurns(turns: Int) {
+        if (_state.value.isStreaming) return
+        val cur = _state.value.activeSession
+        val userIndices = cur.messages.mapIndexedNotNull { idx, msg -> if (msg.role == "user") idx else null }
+        if (userIndices.isEmpty()) {
+            Toast.makeText(getApplication<Application>(), "Nothing to rewind yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val clamped = turns.coerceIn(1, userIndices.size)
+        val targetIdx = userIndices[userIndices.size - clamped]
+        val targetUserMsg = cur.messages[targetIdx]
+        rewindToUserMessage(targetUserMsg.id, restoreToComposer = true)
+    }
+
+    fun editAndResendUserMessage(userMsgId: String, newText: String) {
+        val trimmedText = newText.trim()
+        if (_state.value.isStreaming) return
+        val cur = _state.value.activeSession
+        val idx = cur.messages.indexOfFirst { it.id == userMsgId && it.role == "user" }
+        if (idx < 0) return
+        val orig = cur.messages[idx]
+        if (trimmedText.isEmpty() && orig.attachments.isEmpty()) return
+        val trimmedMsgs = cur.messages.subList(0, idx)
+        val updated = cur.copy(messages = trimmedMsgs, updatedAt = System.currentTimeMillis())
+        _state.update {
+            it.copy(
+                activeSession = updated,
+                pendingAttachments = orig.attachments,
+                errorBanner = null,
+            )
+        }
+        persistIfNeeded(updated)
+        sendMessage(trimmedText)
     }
 
     fun addAttachment(item: AttachedItem) {
@@ -360,13 +498,22 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val attachments = _state.value.pendingAttachments
         if ((text.isEmpty() && attachments.isEmpty()) || _state.value.isStreaming) return
 
-        // Handle built-in slash commands: /learn and /compact
+        // Handle built-in slash commands: /learn, /compact, /rewind, and /pwd
+        if (attachments.isEmpty() && (text == "/pwd" || text.startsWith("/pwd "))) {
+            val arg = text.removePrefix("/pwd").trim().takeIf { it.isNotEmpty() }
+            openPwd(arg)
+            return
+        }
         if (attachments.isEmpty() && (text == "/learn" || text.startsWith("/learn "))) {
             handleLearnCommand(text.removePrefix("/learn").trim())
             return
         }
         if (attachments.isEmpty() && (text == "/compact" || text.startsWith("/compact "))) {
             handleCompactCommand()
+            return
+        }
+        if (attachments.isEmpty() && (text == "/rewind" || text.startsWith("/rewind "))) {
+            handleRewindCommand(text.removePrefix("/rewind").trim())
             return
         }
 
@@ -466,6 +613,24 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    private fun handleRewindCommand(arg: String) {
+        val userCount = _state.value.activeSession.messages.count { it.role == "user" }
+        if (userCount == 0) {
+            Toast.makeText(getApplication<Application>(), "No turns to rewind yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (arg.isBlank()) {
+            _state.update { it.copy(showRewindSheet = true) }
+            return
+        }
+        val n = arg.toIntOrNull()
+        if (n == null || n < 1) {
+            Toast.makeText(getApplication<Application>(), "Usage: /rewind or /rewind <turns>", Toast.LENGTH_SHORT).show()
+            return
+        }
+        rewindTurns(n)
     }
 
     private fun handleLearnCommand(arg: String) {
