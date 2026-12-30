@@ -32,6 +32,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -186,6 +187,7 @@ fun SettingsDialog(
     var mcpUrl by remember(settings) { mutableStateOf(settings.mcpServerUrl) }
     var mcpToken by remember(settings) { mutableStateOf(settings.mcpBearerToken) }
     var systemPrompt by remember(settings) { mutableStateOf(settings.systemPrompt) }
+    var maxToolRounds by remember(settings) { mutableStateOf(settings.maxToolRounds.coerceIn(5, 100)) }
     var showKey by remember { mutableStateOf(false) }
     var copiedScript by remember { mutableStateOf(false) }
     var artifactBusy by remember { mutableStateOf(false) }
@@ -229,6 +231,32 @@ fun SettingsDialog(
                     maxLines = 3,
                     modifier = Modifier.fillMaxWidth(),
                 )
+
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "Max tool calls per turn",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            "$maxToolRounds",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    Slider(
+                        value = maxToolRounds.toFloat(),
+                        onValueChange = { maxToolRounds = it.toInt().coerceIn(5, 100) },
+                        valueRange = 5f..100f,
+                        steps = 94,
+                    )
+                }
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
@@ -362,6 +390,7 @@ fun SettingsDialog(
                         mcpServerUrl = mcpUrl.trim(),
                         mcpBearerToken = mcpToken.trim(),
                         systemPrompt = systemPrompt,
+                        maxToolRounds = maxToolRounds.coerceIn(5, 100),
                     ),
                 )
                 onDismiss()

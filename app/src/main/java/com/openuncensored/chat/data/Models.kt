@@ -90,6 +90,7 @@ data class AppSettings(
     val systemPrompt: String = "",
     val learnedSkills: List<String> = emptyList(),
     val preferencesMemory: String = "",
+    val maxToolRounds: Int = 16,
 )
 
 const val DEFAULT_BASE_URL = "https://api.openuncensored.com/v1"
