@@ -16,6 +16,7 @@ Native Android (Jetpack Compose + Material You) chat client for the [OpenUncenso
   - One-tap **Clean MCP artifacts** and **Download all artifacts** (`.zip`) in Settings
   - Built-in `termux-python` skill (prefers `pkg` binaries over `pip` compilation and `$TMPDIR` over `/tmp`)
 - **Attachments** — modern Android Photo Picker (`PickVisualMedia`, gated by model image support) + document picker (`OpenDocument`)
+- **Tappable Links** — any URL the agent writes in a reply is auto-linkified into a tappable, themed link (bare URLs, `[label](url)` links, and links inside KaTeX/math blocks all open in your browser)
 - **Slash Commands** — `/learn <note>` (persistent skills injected into every chat, `/learn clear` to reset) and `/compact` (summarizes older messages to free context)
 
 ## Termux Python MCP Quickstart
@@ -40,3 +41,7 @@ Requires JDK 17 and Android SDK 35 (`compileSdk = 35`, `minSdk = 26`).
 ## Releases
 
 Push a tag matching `v*` (for example `v1.0.0`) to trigger the GitHub Actions release pipeline in [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds the APK, generates its SHA-256 checksum, and publishes a GitHub Release.
+
+## License
+
+Licensed under the [GNU General Public License v3.0](LICENSE) (GPL-3.0-or-later).

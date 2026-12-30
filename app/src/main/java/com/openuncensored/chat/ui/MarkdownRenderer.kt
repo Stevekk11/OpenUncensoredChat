@@ -1,10 +1,14 @@
 package com.openuncensored.chat.ui
 
 import android.annotation.SuppressLint
+import android.content.Intent
+import android.net.Uri
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import java.util.concurrent.ConcurrentHashMap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -40,7 +44,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -341,12 +348,37 @@ private fun markdownWithLatexToHtml(text: String): String {
         "@@KATEX_${idx}@@"
     }
     var html = escapeHtml(protectedText)
-    // Inline code
-    html = html.replace(Regex("""`([^`]+)`""")) { "<code>${it.groupValues[1]}</code>" }
-    // Links
-    html = html.replace(Regex("""\[([^\]]+)\]\((https?://[^)\s]+)\)""")) {
-        """<a href="${it.groupValues[2]}">${it.groupValues[1]}</a>"""
+    // Inline code (protected so URLs inside it are never linkified)
+    val codePlaceholders = mutableListOf<String>()
+    html = html.replace(Regex("""`([^`]+)`""")) {
+        val idx = codePlaceholders.size
+        codePlaceholders += "<code>${it.groupValues[1]}</code>"
+        "\u0002CODE${idx}\u0002"
     }
+    // Markdown links (protected so their href is never linkified again)
+    val linkPlaceholders = mutableListOf<String>()
+    html = html.replace(Regex("""\[([^\]]+)\]\((https?://[^)\s]+)\)""")) {
+        val idx = linkPlaceholders.size
+        linkPlaceholders += """<a href="${it.groupValues[2]}">${it.groupValues[1]}</a>"""
+        "\u0002LNK${idx}\u0002"
+    }
+    // Bare URLs written by the agent become real, tappable links
+    html = html.replace(Regex(BARE_URL_PATTERN)) { m ->
+        val raw = m.groupValues[1]
+        val trailing = StringBuilder()
+        var url = raw
+        while (url.isNotEmpty() && url.last() in URL_TRAILING_PUNCT) {
+            trailing.insert(0, url.last())
+            url = url.dropLast(1)
+        }
+        while (url.endsWith(")") && url.count { it == '(' } < url.count { it == ')' }) {
+            trailing.insert(0, ')')
+            url = url.dropLast(1)
+        }
+        if (url.isEmpty()) raw else """<a href="$url">$url</a>$trailing"""
+    }
+    linkPlaceholders.forEachIndexed { idx, a -> html = html.replace("\u0002LNK${idx}\u0002", a) }
+    codePlaceholders.forEachIndexed { idx, c -> html = html.replace("\u0002CODE${idx}\u0002", c) }
     // Bold + italic, bold, strike, italic
     html = html.replace(Regex("""\*\*\*(.+?)\*\*\*"""), "<strong><em>$1</em></strong>")
     html = html.replace(Regex("""\*\*(.+?)\*\*"""), "<strong>$1</strong>")
@@ -509,6 +541,20 @@ private fun KatexWebBlock(
                 isNestedScrollingEnabled = false
                 settings.javaScriptEnabled = true
                 settings.allowFileAccess = true
+                // Tapping a link inside a KaTeX block must open it in the browser,
+                // not navigate this tiny WebView away from the rendered message.
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                        val url = request?.url?.toString() ?: return false
+                        if (!url.startsWith("http://") && !url.startsWith("https://")) return false
+                        return try {
+                            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            true
+                        } catch (e: Exception) {
+                            false
+                        }
+                    }
+                }
                 settings.loadWithOverviewMode = false
                 settings.useWideViewPort = false
                 settings.textZoom = 100
@@ -690,26 +736,42 @@ private fun splitTableRow(line: String): List<String> {
     return line.trim().removePrefix("|").removeSuffix("|").split("|").map { it.trim() }
 }
 
+// Bare URLs written by the agent in prose, e.g. https://example.com/a_(b)
+private const val BARE_URL_PATTERN = """(https?://[^\s<>\[\]"'\x60]+)"""
+
+// Trailing characters that are almost never part of a URL written in prose.
+private const val URL_TRAILING_PUNCT = ".,;:!?*_~"
+
+private fun linkStyles(linkColor: Color) = TextLinkStyles(
+    style = SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline),
+)
+
+private fun AnnotatedString.Builder.appendUrlLink(url: String, label: String, linkColor: Color) {
+    withLink(LinkAnnotation.Url(url = url, styles = linkStyles(linkColor))) { append(label) }
+}
+
 private fun formatInlineRichText(text: String, codeBg: Color, linkColor: Color): AnnotatedString = buildAnnotatedString {
     // Capture groups:
     // 1: inline code `...`
     // 2: inline LaTeX \(...\)
     // 3: inline LaTeX $...$
-    // 4: markdown link label [label](url)
-    // 5: bold+italic ***...***
-    // 6: bold **...**
-    // 7: strikethrough ~~...~~
-    // 8: italic *...*
+    // 4: markdown link label [label](url)   -> 5: the url
+    // 6: bold+italic ***...***
+    // 7: bold **...**
+    // 8: strikethrough ~~...~~
+    // 9: italic *...*
+    // 10: bare URL (https://...) written by the agent
     val tokenRegex = Regex(
         listOf(
             """`([^`]+)`""",
             """\\\((.+?)\\\)""",
             """\$(?!\s)([^$\n]+?)(?<!\s)\$""",
-            """\[([^\]]+)\]\((?:https?://[^)\s]+)\)""",
+            """\[([^\]]+)\]\((https?://[^)\s]+)\)""",
             """\*\*\*(.+?)\*\*\*""",
             """\*\*(.+?)\*\*""",
             """~~(.+?)~~""",
             """\*(?!\s)([^*\n]+?)(?<!\s)\*""",
+            BARE_URL_PATTERN,
         ).joinToString("|"),
     )
     var last = 0
@@ -728,25 +790,45 @@ private fun formatInlineRichText(text: String, codeBg: Color, linkColor: Color):
                 SpanStyle(fontFamily = FontFamily.Serif, fontStyle = FontStyle.Italic),
             ) { append(renderLatexToUnicode(m.groupValues[3])) }
 
-            m.groupValues[4].isNotEmpty() -> withStyle(
-                SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline),
-            ) { append(m.groupValues[4]) }
-
-            m.groupValues[5].isNotEmpty() -> withStyle(
-                SpanStyle(fontWeight = FontWeight.Bold, fontStyle = FontStyle.Italic),
-            ) { append(m.groupValues[5]) }
+            m.groupValues[4].isNotEmpty() -> appendUrlLink(
+                url = m.groupValues[5],
+                label = m.groupValues[4],
+                linkColor = linkColor,
+            )
 
             m.groupValues[6].isNotEmpty() -> withStyle(
-                SpanStyle(fontWeight = FontWeight.Bold),
+                SpanStyle(fontWeight = FontWeight.Bold, fontStyle = FontStyle.Italic),
             ) { append(m.groupValues[6]) }
 
             m.groupValues[7].isNotEmpty() -> withStyle(
-                SpanStyle(textDecoration = TextDecoration.LineThrough),
+                SpanStyle(fontWeight = FontWeight.Bold),
             ) { append(m.groupValues[7]) }
 
             m.groupValues[8].isNotEmpty() -> withStyle(
-                SpanStyle(fontStyle = FontStyle.Italic),
+                SpanStyle(textDecoration = TextDecoration.LineThrough),
             ) { append(m.groupValues[8]) }
+
+            m.groupValues[9].isNotEmpty() -> withStyle(
+                SpanStyle(fontStyle = FontStyle.Italic),
+            ) { append(m.groupValues[9]) }
+
+            m.groupValues[10].isNotEmpty() -> {
+                val raw = m.groupValues[10]
+                val trailing = StringBuilder()
+                var url = raw
+                // Split off sentence punctuation that accidentally got swallowed by the URL.
+                while (url.isNotEmpty() && url.last() in URL_TRAILING_PUNCT) {
+                    trailing.insert(0, url.last())
+                    url = url.dropLast(1)
+                }
+                // A closing paren only belongs to the URL when it balances an opening one.
+                while (url.endsWith(")") && url.count { it == '(' } < url.count { it == ')' }) {
+                    trailing.insert(0, ')')
+                    url = url.dropLast(1)
+                }
+                if (url.isNotEmpty()) appendUrlLink(url = url, label = url, linkColor = linkColor)
+                if (trailing.isNotEmpty()) append(trailing.toString())
+            }
 
             else -> append(m.value)
         }
