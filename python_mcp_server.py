@@ -184,6 +184,43 @@ TOOLS = [
         },
     },
     {
+        "name": "run_js",
+        "description": (
+            "Run JavaScript/TypeScript, npm, npx, or JS framework CLIs (Vite, React, Next.js, tsc, Vitest, etc.) "
+            "via Node.js in Termux with non-interactive env defaults and abort support."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["eval", "npm", "npx", "command"],
+                    "description": "eval = run inline JS with node (default); npm = run `npm <command>`; npx = run `npx --yes <command>`; command = run any JS/framework shell command.",
+                },
+                "code": {
+                    "type": "string",
+                    "description": "Inline JavaScript code to execute when mode is 'eval'.",
+                },
+                "command": {
+                    "type": "string",
+                    "description": "Arguments for npm/npx (e.g. 'install lodash', 'tsx app.ts') or shell command when mode is 'command'.",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Working directory (supports ~, defaults to ~/.mcp_artifacts).",
+                },
+                "esm": {
+                    "type": "boolean",
+                    "description": "When mode is 'eval', run Node with --input-type=module for ES imports.",
+                },
+                "timeout_sec": {
+                    "type": "integer",
+                    "description": "Timeout in seconds (default 300, max 900).",
+                },
+            },
+        },
+    },
+    {
         "name": "read_file",
         "description": "Read UTF-8 text from a file path (up to 32 KB).",
         "inputSchema": {
@@ -413,9 +450,9 @@ def git_file_diff(repo: str, path: str, before_head: str = "", after_head: str =
 def _wrap_git(name: str, args: dict, blocks: list, is_error: bool) -> list:
     """After a mutating tool call, report files changed (and snapshot inline diffs) in any touched git repo."""
     _GIT_TL.git_changes = []
-    if name not in ("run_shell", "run_python"):
+    if name not in ("run_shell", "run_python", "run_js"):
         return blocks
-    text = str(args.get("command", "")) + " " + str(args.get("code", ""))
+    text = " ".join(str(args.get(k, "")) for k in ("command", "code", "cwd"))
     repos = _find_repos(text)
     if not repos:
         return blocks
@@ -519,6 +556,98 @@ def call_tool(name: str, args: dict) -> tuple[list[dict], bool]:
                     proc.kill()
                 proc.communicate()
             return [{"type": "text", "text": f"Error: Command timed out after {timeout}s"}], True
+        except Exception as exc:
+            return [{"type": "text", "text": f"Error: {exc}"}], True
+        finally:
+            if proc is not None:
+                with _PROC_LOCK:
+                    _ACTIVE_PROCS.discard(proc)
+
+    if name == "run_js":
+        mode = str(args.get("mode", "")).strip().lower()
+        code = str(args.get("code", ""))
+        cmd_arg = str(args.get("command", "")).strip()
+        if not mode:
+            mode = "eval" if code.strip() else "command"
+        esm = bool(args.get("esm", False))
+        timeout = max(1, min(900, int(args.get("timeout_sec", 300))))
+        raw_cwd = str(args.get("cwd", "")).strip()
+        work_dir = os.path.abspath(os.path.expanduser(raw_cwd)) if raw_cwd else ARTIFACTS_DIR
+        if not os.path.isdir(work_dir):
+            if raw_cwd:
+                return [{"type": "text", "text": f"Error: cwd does not exist: {work_dir}"}], True
+            os.makedirs(work_dir, exist_ok=True)
+
+        required_bin = "npm" if mode == "npm" else ("npx" if mode == "npx" else "node")
+        if shutil.which(required_bin) is None:
+            return [{
+                "type": "text",
+                "text": (
+                    f"Error: `{required_bin}` is not installed in Termux. "
+                    "Install Node.js first via `mcp_run_shell` with: `pkg install -y nodejs-lts`"
+                ),
+            }], True
+
+        env = os.environ.copy()
+        env.setdefault("CI", "true")
+        env.setdefault("npm_config_yes", "true")
+        env.setdefault("npm_config_fund", "false")
+        env.setdefault("npm_config_audit", "false")
+        env.setdefault("NO_COLOR", "1")
+        env.setdefault("FORCE_COLOR", "0")
+
+        proc = None
+        try:
+            if mode == "eval":
+                if not code.strip():
+                    return [{"type": "text", "text": "Error: 'code' is required when mode='eval'."}], True
+                argv = ["node"]
+                if esm:
+                    argv.append("--input-type=module")
+                argv.extend(["-e", code])
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=work_dir,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+            else:
+                if not cmd_arg:
+                    return [{"type": "text", "text": f"Error: 'command' is required when mode='{mode}'."}], True
+                if mode == "npm":
+                    shell_cmd = f"npm {cmd_arg}"
+                elif mode == "npx":
+                    shell_cmd = f"npx --yes {cmd_arg}"
+                else:
+                    shell_cmd = cmd_arg
+                proc = subprocess.Popen(
+                    shell_cmd,
+                    shell=True,
+                    cwd=work_dir,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+            with _PROC_LOCK:
+                _ACTIVE_PROCS.add(proc)
+            stdout, stderr = proc.communicate(timeout=timeout)
+            text = f"exit={proc.returncode}\n{stdout}"
+            if stderr:
+                text += f"\nSTDERR:\n{stderr}"
+            return [{"type": "text", "text": text.strip()[:16000]}], proc.returncode != 0
+        except subprocess.TimeoutExpired:
+            if proc is not None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    proc.kill()
+                proc.communicate()
+            return [{"type": "text", "text": f"Error: JS command timed out after {timeout}s"}], True
         except Exception as exc:
             return [{"type": "text", "text": f"Error: {exc}"}], True
         finally:
@@ -653,8 +782,8 @@ class McpHandler(BaseHTTPRequestHandler):
             _GIT_TL.git_changes = []
             _GIT_TL.before = {}
             _GIT_TL.before_heads = {}
-            if name in ("run_shell", "run_python"):
-                probe = str(args.get("command", "")) + " " + str(args.get("code", ""))
+            if name in ("run_shell", "run_python", "run_js"):
+                probe = " ".join(str(args.get(k, "")) for k in ("command", "code", "cwd"))
                 try:
                     found = _find_repos(probe)
                     _GIT_TL.before = {repo: _git_snapshot(repo) for repo in found}
