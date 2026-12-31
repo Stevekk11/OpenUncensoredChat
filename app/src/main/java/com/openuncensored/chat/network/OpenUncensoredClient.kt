@@ -198,6 +198,22 @@ object OpenUncensoredClient {
                        - Always inspect `git status` and `git diff` before staging/committing; never force-push or rewrite remote history unless the user explicitly asks.
                        - Use explicit commit messages (`git commit -m "..."`) and avoid interactive commands (`git rebase -i`, `git add -p`, pagers — pass `--no-pager`, e.g. `git --no-pager log -n 10 --oneline`).
                     </skill>
+
+                    <skill name="node-js-npm">
+                    Use `mcp_run_js` for JavaScript/TypeScript execution, `npm`, `npx`, and web frameworks (React, Vite, Next.js, Tailwind, Vitest, etc.) in Termux.
+                    1. Availability & installation:
+                       - If `mcp_run_js` reports `node`/`npm`/`npx` is missing, install Node.js in Termux via `mcp_run_shell`: `pkg install -y nodejs-lts` (or `pkg install -y nodejs`).
+                    2. Modes of `mcp_run_js`:
+                       - `mode="eval"` with `code`: run inline JS directly via `node` (set `esm=true` for ES module `import` syntax).
+                       - `mode="npm"` with `command`: run npm subcommands (e.g. `install`, `run build`, `test`, `init -y`).
+                       - `mode="npx"` with `command`: runs `npx --yes <command>` non-interactively (e.g. `create-vite@latest my-app --template react-ts`, `tsx script.ts`, `tsc --noEmit`).
+                       - `mode="command"` with `command`: run any project/framework CLI (`vite build`, `vitest run`, `eslint .`, etc.).
+                       - Always pass `cwd` pointing to the project directory (keep git projects under `${'$'}HOME`, not `~/.mcp_artifacts`).
+                    3. Non-interactive & Termux tips:
+                       - `CI=true` and `npm_config_yes=true` are pre-set automatically.
+                       - NEVER start long-lived dev servers (`npm run dev`, `vite`, `next dev`) without a bounded timeout — prefer one-shot commands (`npm run build`, `vitest run`, `tsc --noEmit`).
+                       - If a native addon fails to compile on Termux ARM64, prefer pure-JS/WASM alternatives or pass `--ignore-scripts` only when safe.
+                    </skill>
                     """.trimIndent(),
                 )
             }
