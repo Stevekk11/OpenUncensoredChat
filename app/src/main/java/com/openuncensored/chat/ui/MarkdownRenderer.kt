@@ -1,14 +1,18 @@
 package com.openuncensored.chat.ui
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import kotlin.math.abs
 import java.util.concurrent.ConcurrentHashMap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -394,6 +398,51 @@ private fun markdownWithLatexToHtml(text: String): String {
 
 private val katexHeightCache = ConcurrentHashMap<Int, Int>()
 
+private class ScrollFriendlyKatexWebView(context: Context) : WebView(context) {
+    @Volatile
+    var hasHorizontalOverflow: Boolean = false
+
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private var downX = 0f
+    private var downY = 0f
+    private var lockedAxis = 0 // 0 = undecided, 1 = horizontal, 2 = vertical
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = event.x
+                downY = event.y
+                lockedAxis = 0
+                // Reserve touch briefly only when the formula actually overflows horizontally,
+                // so a horizontal pan isn't stolen by ModalNavigationDrawer.
+                parent?.requestDisallowInterceptTouchEvent(hasHorizontalOverflow)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = abs(event.x - downX)
+                val dy = abs(event.y - downY)
+                if (lockedAxis == 0 && (dx > touchSlop || dy > touchSlop)) {
+                    if (hasHorizontalOverflow && dx > dy * 1.15f) {
+                        lockedAxis = 1
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    } else {
+                        lockedAxis = 2
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                }
+                if (lockedAxis == 2) {
+                    // Hand vertical scrolling directly back to the parent LazyColumn.
+                    return false
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                lockedAxis = 0
+                parent?.requestDisallowInterceptTouchEvent(false)
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun KatexWebBlock(
@@ -440,17 +489,49 @@ private fun KatexWebBlock(
             }
             #content {
               padding: 3px 0 6px 0;
+              overflow-x: auto;
+              overflow-y: hidden;
+              -webkit-overflow-scrolling: touch;
+              touch-action: pan-x pan-y;
             }
             .display-only {
-              text-align: center;
               overflow-x: auto;
-              padding: 6px 2px 8px 2px;
+              overflow-y: hidden;
+              -webkit-overflow-scrolling: touch;
+              touch-action: pan-x pan-y;
+              padding: 6px 4px 10px 4px;
+            }
+            .display-only .katex-display {
+              margin: 0 auto;
+              width: max-content;
+              min-width: 100%;
+              text-align: center;
+              overflow: visible;
+              padding: 2px 4px;
             }
             .katex-display {
               margin: 0.45em 0;
               overflow-x: auto;
               overflow-y: hidden;
-              padding-bottom: 4px;
+              -webkit-overflow-scrolling: touch;
+              touch-action: pan-x pan-y;
+              padding-bottom: 6px;
+            }
+            .display-only::-webkit-scrollbar,
+            .katex-display::-webkit-scrollbar,
+            #content::-webkit-scrollbar {
+              height: 3px;
+            }
+            .display-only::-webkit-scrollbar-thumb,
+            .katex-display::-webkit-scrollbar-thumb,
+            #content::-webkit-scrollbar-thumb {
+              background: rgba(128, 128, 128, 0.45);
+              border-radius: 3px;
+            }
+            .display-only::-webkit-scrollbar-track,
+            .katex-display::-webkit-scrollbar-track,
+            #content::-webkit-scrollbar-track {
+              background: transparent;
             }
             .katex {
               font-size: 1.06em;
@@ -472,6 +553,17 @@ private fun KatexWebBlock(
           $bodyHtml
           <script>
             var lastH = 0;
+            var lastCanScrollX = null;
+            function checkHorizontalOverflow() {
+              var el = document.getElementById('content');
+              if (!el) return false;
+              if (el.scrollWidth > el.clientWidth + 2) return true;
+              var displays = el.querySelectorAll('.katex-display');
+              for (var i = 0; i < displays.length; i++) {
+                if (displays[i].scrollWidth > displays[i].clientWidth + 2) return true;
+              }
+              return false;
+            }
             function reportHeight() {
               var el = document.getElementById('content');
               if (!el) return;
@@ -480,9 +572,11 @@ private fun KatexWebBlock(
                 el.getBoundingClientRect().height,
                 document.body.scrollHeight || 0
               ));
-              if (window.AndroidSize && h > 0 && h !== lastH) {
+              var canScrollX = checkHorizontalOverflow();
+              if (window.AndroidSize && h > 0 && (h !== lastH || canScrollX !== lastCanScrollX)) {
                 lastH = h;
-                window.AndroidSize.onHeight(h + 8);
+                lastCanScrollX = canScrollX;
+                window.AndroidSize.onMetrics(h + 8, canScrollX);
               }
             }
             document.addEventListener("DOMContentLoaded", function() {
@@ -528,7 +622,7 @@ private fun KatexWebBlock(
     AndroidView(
         modifier = modifier.height(heightDp.dp),
         factory = { ctx ->
-            WebView(ctx).apply {
+            ScrollFriendlyKatexWebView(ctx).apply {
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -558,11 +652,13 @@ private fun KatexWebBlock(
                 settings.loadWithOverviewMode = false
                 settings.useWideViewPort = false
                 settings.textZoom = 100
+                val self = this
                 addJavascriptInterface(
                     object {
                         @JavascriptInterface
-                        fun onHeight(px: Int) {
+                        fun onMetrics(px: Int, canScrollX: Boolean) {
                             post {
+                                self.hasHorizontalOverflow = canScrollX
                                 if (px > 0) {
                                     katexHeightCache[cacheKey] = px
                                     if (px != heightDp) {
